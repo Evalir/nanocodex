@@ -31,7 +31,7 @@ pub use device::{Tty, disable_raw_mode, enable_raw_mode, raw_mode_enabled, size,
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODES: AtomicU8 = AtomicU8::new(0);
-static REPAINT: AtomicBool = AtomicBool::new(false);
+static FULL_REDRAW_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 pub(crate) static PROGRAM_STATUS: AtomicBool = AtomicBool::new(false);
 
@@ -153,7 +153,7 @@ pub struct TerminalSession {
     monochrome: bool,
     stats: FrameStats,
     options: TerminalOptions,
-    phase: Phase,
+    state: SessionState,
     regions: Vec<Rect>,
     spinners: Vec<Position>,
     selection: Option<Selection>,
@@ -170,7 +170,7 @@ impl TerminalSession {
         install_panic_hook();
         enable_raw_mode()?;
         let mut output = stdout();
-        let started = activate(&mut output, modes(options)).and_then(|()| {
+        let started = activate(&mut output, mode_flags(options)).and_then(|()| {
             if options.alternate_screen {
                 Ok(())
             } else {
@@ -192,7 +192,7 @@ impl TerminalSession {
             monochrome: no_color(),
             stats: FrameStats::default(),
             options,
-            phase: Phase::Active,
+            state: SessionState::Active,
             regions: Vec::new(),
             spinners: Vec::new(),
             selection: None,
@@ -222,7 +222,7 @@ impl TerminalSession {
             frame.changed_cells = nanocode_trace::field::Empty
         );
         let _entered = span.enter();
-        self.take_repaint();
+        self.apply_full_redraw_request();
         let area = Rect::new(0, 0, columns, rows);
         if area != self.previous.area {
             self.stale = true;
@@ -322,8 +322,8 @@ impl TerminalSession {
     }
 
     pub fn animate(&mut self, spinner: &str) -> io::Result<bool> {
-        self.take_repaint();
-        if self.stale || self.phase != Phase::Active || self.spinners.is_empty() {
+        self.apply_full_redraw_request();
+        if self.stale || self.state != SessionState::Active || self.spinners.is_empty() {
             return Ok(false);
         }
         let (columns, rows) = size()?;
@@ -378,7 +378,7 @@ impl TerminalSession {
     }
 
     pub fn close(mut self, lines: &[Line<'_>]) -> io::Result<()> {
-        if self.phase != Phase::Active || self.options.alternate_screen {
+        if self.state != SessionState::Active || self.options.alternate_screen {
             return Ok(());
         }
         let (columns, rows) = size()?;
@@ -410,25 +410,30 @@ impl TerminalSession {
     }
 
     pub fn suspend(&mut self) -> io::Result<()> {
-        if self.phase == Phase::Active {
-            let stops = pause_stops()?;
+        if self.state == SessionState::Active {
+            let sigtstp_handler_removed = remove_sigtstp_handler()?;
             restore(&mut self.output);
-            self.phase = Phase::Suspended { stops };
+            self.state = SessionState::Suspended {
+                sigtstp_handler_removed,
+            };
             self.selection = None;
         }
         Ok(())
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
-        if let Phase::Suspended { stops } = self.phase {
-            if stops {
-                resume_stops()?;
+        if let SessionState::Suspended {
+            sigtstp_handler_removed,
+        } = self.state
+        {
+            if sigtstp_handler_removed {
+                install_sigtstp_handler()?;
             }
             enable_raw_mode()?;
-            activate(&mut self.output, modes(self.options))?;
+            activate(&mut self.output, mode_flags(self.options))?;
             self.stale = true;
             self.cursor = None;
-            self.phase = Phase::Active;
+            self.state = SessionState::Active;
         }
         Ok(())
     }
@@ -607,8 +612,8 @@ impl TerminalSession {
         self.truecolor
     }
 
-    fn take_repaint(&mut self) {
-        if REPAINT.swap(false, Ordering::AcqRel) {
+    fn apply_full_redraw_request(&mut self) {
+        if FULL_REDRAW_REQUESTED.swap(false, Ordering::AcqRel) {
             self.stale = true;
             self.cursor = None;
             self.status = None;
@@ -619,7 +624,7 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if self.phase == Phase::Active {
+        if self.state == SessionState::Active {
             restore(&mut self.output);
         }
     }
@@ -924,7 +929,7 @@ const fn ansi256(red: u8, green: u8, blue: u8) -> u8 {
     }
 }
 
-const fn modes(options: TerminalOptions) -> u8 {
+const fn mode_flags(options: TerminalOptions) -> u8 {
     let mut modes = 0;
     if options.alternate_screen {
         modes |= ALTERNATE;
@@ -940,80 +945,80 @@ const fn modes(options: TerminalOptions) -> u8 {
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
-enum Held {
-    Session(u8),
-    Raw,
-    Nothing,
+enum TerminalState {
+    Session { modes: u8 },
+    RawMode,
+    Unmodified,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Phase {
+enum SessionState {
     Active,
-    Suspended { stops: bool },
+    Suspended { sigtstp_handler_removed: bool },
 }
 
 #[cfg(unix)]
-fn pause_stops() -> io::Result<bool> {
-    nanocode_sys::unix::signal::unlisten(nanocode_sys::libc::SIGTSTP)
+fn remove_sigtstp_handler() -> io::Result<bool> {
+    nanocode_sys::unix::signal::restore_original_action(nanocode_sys::libc::SIGTSTP)
 }
 
 #[cfg(windows)]
-const fn pause_stops() -> io::Result<bool> {
+const fn remove_sigtstp_handler() -> io::Result<bool> {
     Ok(false)
 }
 
 #[cfg(unix)]
-fn resume_stops() -> io::Result<()> {
+fn install_sigtstp_handler() -> io::Result<()> {
     nanocode_sys::unix::signal::listen(nanocode_sys::libc::SIGTSTP)
 }
 
 #[cfg(windows)]
-const fn resume_stops() -> io::Result<()> {
+const fn install_sigtstp_handler() -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn stop() -> io::Result<()> {
-    let held = release()?;
-    let stopped = pause_stops().and_then(|paused| {
+pub(crate) fn suspend_process() -> io::Result<()> {
+    let state = leave_terminal_modes()?;
+    let suspended = remove_sigtstp_handler().and_then(|handler_removed| {
         let raised = nanocode_sys::unix::signal::raise(nanocode_sys::libc::SIGTSTP);
-        if paused {
-            resume_stops()?;
+        if handler_removed {
+            install_sigtstp_handler()?;
         }
         raised
     });
-    reacquire(held)?;
-    stopped
+    enter_terminal_modes(state)?;
+    suspended
 }
 
 #[cfg(unix)]
-pub(crate) fn refresh() -> io::Result<()> {
-    reacquire(release()?)
+pub(crate) fn reset_terminal_modes() -> io::Result<()> {
+    enter_terminal_modes(leave_terminal_modes()?)
 }
 
 #[cfg(unix)]
-fn release() -> io::Result<Held> {
+fn leave_terminal_modes() -> io::Result<TerminalState> {
     if ACTIVE.load(Ordering::Acquire) {
         let modes = MODES.load(Ordering::Acquire);
         restore(&mut stdout());
-        return Ok(Held::Session(modes));
+        return Ok(TerminalState::Session { modes });
     }
     if raw_mode_enabled() {
         disable_raw_mode()?;
-        return Ok(Held::Raw);
+        return Ok(TerminalState::RawMode);
     }
-    Ok(Held::Nothing)
+    Ok(TerminalState::Unmodified)
 }
 
 #[cfg(unix)]
-fn reacquire(held: Held) -> io::Result<()> {
-    if let Held::Nothing = held {
+fn enter_terminal_modes(state: TerminalState) -> io::Result<()> {
+    if let TerminalState::Unmodified = state {
         return Ok(());
     }
     enable_raw_mode()?;
-    if let Held::Session(modes) = held {
+    if let TerminalState::Session { modes } = state {
         activate(&mut stdout(), modes)?;
-        REPAINT.store(true, Ordering::Release);
+        FULL_REDRAW_REQUESTED.store(true, Ordering::Release);
     }
     Ok(())
 }

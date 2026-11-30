@@ -32,7 +32,8 @@ static PIPE: OnceLock<io::Result<(OwnedFd, OwnedFd)>> = OnceLock::new();
 static PENDING: [AtomicBool; SIGNALS] = [const { AtomicBool::new(false) }; SIGNALS];
 static INSTALLED: [AtomicBool; SIGNALS] = [const { AtomicBool::new(false) }; SIGNALS];
 static PREVIOUS: [AtomicUsize; SIGNALS] = [const { AtomicUsize::new(0) }; SIGNALS];
-static ORIGINAL: [OnceLock<libc::sigaction>; SIGNALS] = [const { OnceLock::new() }; SIGNALS];
+static ORIGINAL_ACTIONS: [OnceLock<libc::sigaction>; SIGNALS] =
+    [const { OnceLock::new() }; SIGNALS];
 
 #[cfg(target_os = "linux")]
 unsafe fn errno_location() -> *mut libc::c_int {
@@ -92,7 +93,7 @@ pub fn wakeups() -> io::Result<BorrowedFd<'static>> {
     }
 }
 
-fn index(signal: libc::c_int) -> io::Result<usize> {
+fn signal_index(signal: libc::c_int) -> io::Result<usize> {
     usize::try_from(signal)
         .ok()
         .filter(|index| *index > 0 && *index < SIGNALS)
@@ -100,7 +101,7 @@ fn index(signal: libc::c_int) -> io::Result<usize> {
 }
 
 pub fn listen(signal: libc::c_int) -> io::Result<()> {
-    let index = index(signal)?;
+    let index = signal_index(signal)?;
     if FORBIDDEN.contains(&signal) {
         return Err(io::Error::other(format!(
             "Refusing to register signal {signal}"
@@ -124,13 +125,13 @@ pub fn listen(signal: libc::c_int) -> io::Result<()> {
     if previous.sa_flags & libc::SA_SIGINFO == 0 {
         PREVIOUS[index].store(previous.sa_sigaction, Ordering::SeqCst);
     }
-    ORIGINAL[index].get_or_init(|| previous);
+    ORIGINAL_ACTIONS[index].get_or_init(|| previous);
     Ok(())
 }
 
-pub fn unlisten(signal: libc::c_int) -> io::Result<bool> {
-    let index = index(signal)?;
-    let Some(original) = ORIGINAL[index].get() else {
+pub fn restore_original_action(signal: libc::c_int) -> io::Result<bool> {
+    let index = signal_index(signal)?;
+    let Some(original) = ORIGINAL_ACTIONS[index].get() else {
         return Ok(false);
     };
     if !INSTALLED[index].swap(false, Ordering::SeqCst) {

@@ -58,10 +58,10 @@ pub fn enable_raw_mode() -> io::Result<()> {
         return Ok(());
     }
     let tty = tty()?;
-    let original = uninterrupted(|| nanocode_sys::unix::terminal_attributes(&tty))?;
+    let original = retry_on_interrupt(|| nanocode_sys::unix::terminal_attributes(&tty))?;
     let mut raw = original.clone();
     raw.make_raw();
-    uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &raw))?;
+    retry_on_interrupt(|| nanocode_sys::unix::set_terminal_attributes(&tty, &raw))?;
     assert!(
         ORIGINAL_MODE.put(original).is_none(),
         "raw mode is entered once before it is left"
@@ -74,7 +74,7 @@ pub fn disable_raw_mode() -> io::Result<()> {
         return Ok(());
     };
     let restored = tty().and_then(|tty| {
-        uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &original))
+        retry_on_interrupt(|| nanocode_sys::unix::set_terminal_attributes(&tty, &original))
     });
     if restored.is_err() {
         ORIGINAL_MODE.put(original);
@@ -110,14 +110,14 @@ fn tput(capability: &str) -> Option<u16> {
 }
 
 pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    uninterrupted(|| nanocode_sys::unix::readable_now(fd))
+    retry_on_interrupt(|| nanocode_sys::unix::readable_now(fd))
 }
 
-fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn retry_on_interrupt<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match call() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            done => return done,
+            result => return result,
         }
     }
 }
