@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io::{self, Stdout, Write, stdout},
     panic,
     sync::{
@@ -123,6 +124,25 @@ pub enum ProgramStatus {
     Error,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct ProgramStatusRecord {
+    status: ProgramStatus,
+    title: String,
+    message: String,
+}
+
+impl ProgramStatusRecord {
+    pub fn new(status: ProgramStatus, title: &str, message: &str) -> Self {
+        use crate::format::sanitize_terminal_text_inline;
+
+        Self {
+            status,
+            title: sanitize_terminal_text_inline(title).into_owned(),
+            message: sanitize_terminal_text_inline(message).into_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Blocker {
     Auth,
@@ -159,7 +179,8 @@ pub struct TerminalSession {
     selection: Option<Selection>,
     changed: Vec<usize>,
     scrollback: Vec<Line<'static>>,
-    status: Option<(ProgramStatus, Option<String>)>,
+    status: Option<(String, ProgramStatusRecord)>,
+    status_children: BTreeMap<String, ProgramStatusRecord>,
     attention: ProgramStatus,
     focused: bool,
     window_title: Option<String>,
@@ -199,6 +220,7 @@ impl TerminalSession {
             changed: Vec::new(),
             scrollback: Vec::new(),
             status: None,
+            status_children: BTreeMap::new(),
             attention: ProgramStatus::Idle,
             focused: true,
             window_title: None,
@@ -415,6 +437,8 @@ impl TerminalSession {
             restore(&mut self.output);
             self.phase = Phase::Suspended { stops };
             self.selection = None;
+            self.status = None;
+            self.status_children.clear();
         }
         Ok(())
     }
@@ -537,18 +561,82 @@ impl TerminalSession {
         status: ProgramStatus,
         title: Option<&str>,
     ) -> io::Result<()> {
-        if !PROGRAM_STATUS.load(Ordering::Acquire)
-            || self
-                .status
-                .as_ref()
-                .is_some_and(|(reported, shown)| *reported == status && shown.as_deref() == title)
+        self.report_status_with_message(app, status, ansi::reportable_title(title), "")
+    }
+
+    pub fn supports_program_status(&self) -> bool {
+        self.phase == Phase::Active && PROGRAM_STATUS.load(Ordering::Acquire)
+    }
+
+    pub fn report_status_with_message(
+        &mut self,
+        app: &str,
+        status: ProgramStatus,
+        title: Option<&str>,
+        message: &str,
+    ) -> io::Result<()> {
+        if !self.supports_program_status() {
+            return Ok(());
+        }
+        self.take_repaint();
+        let record = ProgramStatusRecord::new(status, title.unwrap_or_default(), message);
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|(reported_app, reported)| reported_app == app && *reported == record)
         {
             return Ok(());
         }
-        self.status = Some((status, title.map(str::to_owned)));
         let mut bytes = Vec::new();
-        ansi::program_status(&mut bytes, app, status, title);
-        execute(&mut self.output, &bytes)
+        ansi::program_status(&mut bytes, ansi::StatusAddress::Root(app), &record);
+        execute(&mut self.output, &bytes)?;
+        self.status = Some((app.to_owned(), record));
+        Ok(())
+    }
+
+    pub fn report_status_children(
+        &mut self,
+        mut children: BTreeMap<String, ProgramStatusRecord>,
+    ) -> io::Result<()> {
+        if !self.supports_program_status() {
+            return Ok(());
+        }
+        self.take_repaint();
+        children.retain(|id, record| ansi::reportable_status_child(id, record));
+        if children.len() >= ansi::PROGRAM_STATUS_MAX_RECORDS {
+            nanocode_trace::warn!(
+                target: "nanocode", children = children.len(),
+                limit = ansi::PROGRAM_STATUS_MAX_RECORDS - 1,
+                "OSC 7501 child record limit exceeded"
+            );
+            children = children
+                .into_iter()
+                .take(ansi::PROGRAM_STATUS_MAX_RECORDS - 1)
+                .collect();
+        }
+        let cleared_ancestor = |id: &str| {
+            id.match_indices('/').any(|(separator, _)| {
+                id.get(..separator).is_some_and(|ancestor| {
+                    self.status_children.contains_key(ancestor) && !children.contains_key(ancestor)
+                })
+            })
+        };
+        let mut bytes = Vec::new();
+        for id in self.status_children.keys() {
+            if !children.contains_key(id) && !cleared_ancestor(id) {
+                ansi::clear_status_child(&mut bytes, id);
+            }
+        }
+        for (id, record) in &children {
+            if self.status_children.get(id) != Some(record) || cleared_ancestor(id) {
+                ansi::program_status(&mut bytes, ansi::StatusAddress::Child(id), record);
+            }
+        }
+        if !bytes.is_empty() {
+            execute(&mut self.output, &bytes)?;
+        }
+        self.status_children = children;
+        Ok(())
     }
 
     pub fn set_window_title(&mut self, title: &str) -> io::Result<()> {
@@ -616,6 +704,7 @@ impl TerminalSession {
             self.stale = true;
             self.cursor = None;
             self.status = None;
+            self.status_children.clear();
             self.window_title = None;
         }
     }

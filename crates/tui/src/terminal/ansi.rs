@@ -264,39 +264,94 @@ const BASE64_ALPHABET: &[u8; 64] =
 const BASE64_PADDING: u8 = b'=';
 const SEXTET_MASK: u32 = 0b11_1111;
 
+const PROGRAM_STATUS_SEGMENT_BYTES: usize = 32;
+const PROGRAM_STATUS_ID_BYTES: usize = 128;
+const PROGRAM_STATUS_ID_DEPTH: usize = 8;
 const PROGRAM_STATUS_TITLE_BYTES: usize = 192;
+const PROGRAM_STATUS_MESSAGE_BYTES: usize = 2048;
+const PROGRAM_STATUS_SEQUENCE_BYTES: usize = 4096;
+pub(crate) const PROGRAM_STATUS_MAX_RECORDS: usize = 256;
 
-pub(crate) fn program_status(
+fn status_segment(segment: &str) -> bool {
+    (1..=PROGRAM_STATUS_SEGMENT_BYTES).contains(&segment.len())
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte))
+}
+
+pub(crate) fn reportable_status_child(id: &str, report: &super::ProgramStatusRecord) -> bool {
+    if id.len() > PROGRAM_STATUS_ID_BYTES
+        || id.split('/').count() > PROGRAM_STATUS_ID_DEPTH
+        || !id.split('/').all(status_segment)
+    {
+        nanocode_trace::warn!(target: "nanocode", %id, "invalid OSC 7501 record ID");
+        return false;
+    }
+    let title = reportable_status_text("title", &report.title, PROGRAM_STATUS_TITLE_BYTES);
+    let message = reportable_status_text("msg", &report.message, PROGRAM_STATUS_MESSAGE_BYTES);
+    title && message
+}
+
+fn reportable_status_text(key: &str, value: &str, limit: usize) -> bool {
+    if value.len() <= limit {
+        return true;
+    }
+    nanocode_trace::warn!(
+        target: "nanocode", field = key, bytes = value.len(), limit,
+        "OSC 7501 text limit exceeded"
+    );
+    false
+}
+
+pub(super) enum StatusAddress<'a> {
+    Root(&'a str),
+    Child(&'a str),
+}
+
+pub(super) fn program_status(
     bytes: &mut Vec<u8>,
-    app: &str,
-    status: super::ProgramStatus,
-    title: Option<&str>,
+    address: StatusAddress<'_>,
+    report: &super::ProgramStatusRecord,
 ) {
     use super::{Blocker, ProgramStatus};
-    assert!(
-        (1..=32).contains(&app.len())
-            && app
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.+-".contains(&byte)),
-        "a program status app is 1 to 32 of [A-Za-z0-9_.+-]"
-    );
-    let state = match status {
+    let state = match report.status {
         ProgramStatus::Idle => "idle",
         ProgramStatus::Working => "working",
         ProgramStatus::Done => "done",
         ProgramStatus::Blocked(Blocker::Auth) => "blocked:kind=auth",
         ProgramStatus::Error => "error",
     };
-    write!(bytes, "\x1b]7501;state={state}:app={app}").expect("writing to a Vec cannot fail");
-    if let Some(title) = reportable_title(title) {
-        let mut encoded = String::from(":title=");
-        nanocode_sys::base64::STANDARD.encode_string(title, &mut encoded);
-        bytes.extend_from_slice(encoded.as_bytes());
+    let start = bytes.len();
+    assert!(write!(bytes, "\x1b]7501;state={state}").is_ok());
+    match address {
+        StatusAddress::Root(app) => {
+            assert!(status_segment(app), "invalid program status app");
+            assert!(write!(bytes, ":app={app}").is_ok());
+        }
+        StatusAddress::Child(id) => assert!(write!(bytes, ":id={id}").is_ok()),
+    }
+    for (key, value, limit) in [
+        ("title", &report.title, PROGRAM_STATUS_TITLE_BYTES),
+        ("msg", &report.message, PROGRAM_STATUS_MESSAGE_BYTES),
+    ] {
+        if !value.is_empty() && reportable_status_text(key, value, limit) {
+            let mut encoded = format!(":{key}=");
+            nanocode_sys::base64::STANDARD.encode_string(value, &mut encoded);
+            bytes.extend_from_slice(encoded.as_bytes());
+        }
     }
     bytes.extend_from_slice(b"\x1b\\");
+    debug_assert!(bytes.len() - start <= PROGRAM_STATUS_SEQUENCE_BYTES);
 }
 
-fn reportable_title(title: Option<&str>) -> Option<&str> {
+pub(crate) fn clear_status_child(bytes: &mut Vec<u8>, id: &str) {
+    let start = bytes.len();
+    assert!(write!(bytes, "\x1b]7501;state=clear:id={id}").is_ok());
+    bytes.extend_from_slice(b"\x1b\\");
+    debug_assert!(bytes.len() - start <= PROGRAM_STATUS_SEQUENCE_BYTES);
+}
+
+pub(super) fn reportable_title(title: Option<&str>) -> Option<&str> {
     title.filter(|title| {
         !title.is_empty()
             && title.len() <= PROGRAM_STATUS_TITLE_BYTES

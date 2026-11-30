@@ -45,6 +45,7 @@ use crate::{
 };
 
 mod opening;
+mod program_status;
 pub(crate) mod reload;
 mod running;
 
@@ -228,11 +229,10 @@ pub enum TurnState {
     },
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum Unseen {
     Nothing,
-    Done,
-    Failed,
+    Done(String),
+    Failed(String),
 }
 
 pub enum PickerPurpose {
@@ -742,7 +742,7 @@ impl App {
                 scheduler.request_at(at);
             }
             let status = self.program_status();
-            terminal.report_status(PROGRAM_STATUS_APP, status, self.title())?;
+            self.report_program_status(terminal, status)?;
             terminal.notify(PROGRAM_STATUS_APP, status, self.title())?;
             terminal.set_window_title(self.title().unwrap_or(PROGRAM_STATUS_APP))?;
             self.report_resume(terminal)?;
@@ -915,8 +915,8 @@ impl App {
         }
         match self.unseen {
             Unseen::Nothing => ProgramStatus::Idle,
-            Unseen::Done => ProgramStatus::Done,
-            Unseen::Failed => ProgramStatus::Error,
+            Unseen::Done(_) => ProgramStatus::Done,
+            Unseen::Failed(_) => ProgramStatus::Error,
         }
     }
 
@@ -1083,8 +1083,10 @@ impl App {
                     .map(|result| crate::rewind::Before::Turn(result.clone()));
                 self.unseen = match (&result, self.interrupting) {
                     (_, true) => Unseen::Nothing,
-                    (Ok(_), false) => Unseen::Done,
-                    (Err(_), false) => Unseen::Failed,
+                    (Ok(result), false) => {
+                        Unseen::Done(program_status::first_line(result.final_message()))
+                    }
+                    (Err(error), false) => Unseen::Failed(program_status::first_line(error)),
                 };
                 if std::mem::take(&mut self.resuming) && result.is_err() && !self.interrupting {
                     self.hold_after_failed_resume();
@@ -1347,6 +1349,7 @@ impl App {
             .is_none_or(|agent| agent.session_id() != ready.agent.session_id())
         {
             self.rewinds.clear();
+            self.unseen = Unseen::Nothing;
             self.boundary = (ready.history.as_ref().is_none_or(Vec::is_empty)
                 && ready.prompts.is_empty()
                 && ready.pending.is_empty())
