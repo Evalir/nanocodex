@@ -19,34 +19,40 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          cli =
+            nc:
+            pkgs.rustPlatform.buildRustPackage {
+              pname = "nanocode";
+              inherit version;
+              src = self;
+              cargoLock.lockFile = ./Cargo.lock;
+              cargoBuildFlags = [
+                "-p"
+                "nanocode-cli"
+                "--bins"
+              ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+                "-p"
+                "nanocode-cua-driver"
+              ];
+              nativeBuildInputs = [ pkgs.makeWrapper ];
+              RUSTC_WRAPPER = "";
+              doCheck = false;
+              postInstall = ''
+                mkdir -p $out/libexec/nanocode
+                mv $out/bin/* $out/libexec/nanocode/
+                for program in $out/libexec/nanocode/*; do
+                  makeWrapper $program $out/bin/$(basename $program) \
+                    --set-default CUA_REPL_NODE ${pkgs.nodejs}/bin/node
+                done
+              ''
+              + pkgs.lib.optionalString nc ''
+                ln -s nanocode $out/bin/nc
+              '';
+            };
         in
         rec {
-          nanocode = pkgs.rustPlatform.buildRustPackage {
-            pname = "nanocode";
-            inherit version;
-            src = self;
-            cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [
-              "-p"
-              "nanocode-cli"
-              "--bins"
-            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-              "-p"
-              "nanocode-cua-driver"
-            ];
-            nativeBuildInputs = [ pkgs.makeWrapper ];
-            RUSTC_WRAPPER = "";
-            doCheck = false;
-            postInstall = ''
-              mkdir -p $out/libexec/nanocode
-              mv $out/bin/* $out/libexec/nanocode/
-              for program in $out/libexec/nanocode/*; do
-                makeWrapper $program $out/bin/$(basename $program) \
-                  --set-default CUA_REPL_NODE ${pkgs.nodejs}/bin/node
-              done
-              ln -s nanocode $out/bin/nc
-            '';
-          };
+          nanocode = cli true;
+          nanocode-no-nc = cli false;
           default = nanocode;
         }
       );
