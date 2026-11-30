@@ -103,28 +103,45 @@ else
 fi
 if [ -n "$fresh" ]; then echo "nanocode: installed $bin/$run" >&2; fi
 if [ -n "$netcat" ]; then echo "nanocode: nc now runs nanocode ahead of $netcat (netcat); rerun the installer with NANOCODE_NC=0 to keep netcat as nc" >&2; fi
-case ":$PATH:" in
-  *":$bin:"*) ;;
-  *)
-    case "$(basename "${SHELL:-sh}")" in
-      zsh) profile="$HOME/.zshrc"; line="export PATH=\"$bin:\$PATH\"" ;;
-      bash) profile="$HOME/.bashrc"; line="export PATH=\"$bin:\$PATH\"" ;;
-      fish) profile="$HOME/.config/fish/conf.d/nanocode.fish"; line="fish_add_path $bin" ;;
-      *) profile="" ;;
-    esac
-    if [ -n "$profile" ] && [ -z "${NANOCODE_NO_MODIFY_PATH:-}" ]; then
-      mkdir -p "$(dirname "$profile")"
-      if grep -qsF "$line" "$profile"; then
-        echo "nanocode: $profile puts $bin on your PATH; open a new shell to run $run" >&2
-      else
-        printf '\n%s\n' "$line" >> "$profile"
-        echo "nanocode: added $bin to your PATH in $profile; open a new shell to run $run" >&2
-      fi
-    else
-      echo "nanocode: add $bin to your PATH to run $run from anywhere" >&2
+shell="$(basename "${SHELL:-sh}")"
+envline=". \"\$HOME/.nanocode/env\""
+legacy="export PATH=\"$bin:\$PATH\""
+fishdir="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
+fishline="contains -- \"$bin\" \$PATH; or set -gx PATH \"$bin\" \$PATH"
+configured=
+changed=
+profile() {
+  if grep -qsF -e "$envline" -e "$legacy" "$1"; then
+    configured=1
+  elif [ -f "$1" ] || [ "$shell" = "${2:-}" ]; then
+    printf '\n%s\n' "$envline" >> "$1"
+    echo "nanocode: added $bin to your PATH in $1" >&2
+    configured=1 changed=1
+  fi
+}
+if [ -z "${NANOCODE_NO_MODIFY_PATH:-}" ]; then
+  mkdir -p "$HOME/.nanocode"
+  printf '%s\n' "case \":\$PATH:\" in *\":$bin:\"*) ;; *) $legacy ;; esac" > "$HOME/.nanocode/env"
+  profile "$HOME/.profile"
+  profile "$HOME/.bash_profile"
+  profile "$HOME/.bashrc" bash
+  profile "${ZDOTDIR:-$HOME}/.zshrc" zsh
+  if [ "$shell" = fish ] || command -v fish >/dev/null 2>&1 || [ -d "$fishdir" ]; then
+    if [ "$(cat "$fishdir/conf.d/nanocode.fish" 2>/dev/null)" != "$fishline" ]; then
+      mkdir -p "$fishdir/conf.d"
+      printf '%s\n' "$fishline" > "$fishdir/conf.d/nanocode.fish"
+      echo "nanocode: added $bin to your PATH in $fishdir/conf.d/nanocode.fish" >&2
+      changed=1
     fi
-    ;;
-esac
+    configured=1
+  fi
+fi
+case ":$PATH:" in *":$bin:"*) found=1 ;; *) found= ;; esac
+if [ -n "$changed" ] || { [ -n "$configured" ] && [ -z "$found" ]; }; then
+  echo "nanocode: open a new shell to run $run" >&2
+elif [ -z "$found" ]; then
+  echo "nanocode: add $bin to your PATH to run $run from anywhere" >&2
+fi
 rm -rf "$tmp"
 trap - EXIT
 if [ "$#" -gt 0 ]; then exec "$bin/nanocode" "$@"; fi
