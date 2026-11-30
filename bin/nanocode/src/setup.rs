@@ -113,7 +113,11 @@ pub(crate) async fn login(args: LoginArgs) -> Result<()> {
         );
     }
     if config.method == Some(AuthMethod::Antigravity) {
-        subscription::login(&mut Report::Terminal, !args.no_browser).await?;
+        subscription::login(
+            &mut Report::Terminal,
+            crate::login::opens_browser(args.no_browser),
+        )
+        .await?;
         eprintln!(
             "Signed in to Antigravity. Run: nanocode -m {DEFAULT_MODEL}\nUse --google-auth antigravity to override configured Google API keys, gateways or Vertex settings."
         );
@@ -394,10 +398,10 @@ pub(crate) async fn google(
     report: &mut Report,
 ) -> Result<String> {
     if config.method == Some(AuthMethod::Antigravity) {
-        return subscription::login(report, true).await;
+        return subscription::login(report, crate::login::opens_browser(false)).await;
     }
     if config.method == Some(AuthMethod::GoogleAiPlan) {
-        return plan::login(report, true).await;
+        return plan::login(report, crate::login::opens_browser(false)).await;
     }
     if let Some(method @ (AuthMethod::ApiKey | AuthMethod::VertexExpress | AuthMethod::Gateway)) =
         config.method

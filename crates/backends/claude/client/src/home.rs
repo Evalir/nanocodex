@@ -197,7 +197,14 @@ impl ClaudeHomeLogin {
     }
 
     pub async fn complete(self) -> Result<ClaudeSubscriptionStatus, ClaudeSubscriptionError> {
-        login::complete(self).await
+        self.complete_with_paste(std::future::pending()).await
+    }
+
+    pub async fn complete_with_paste(
+        self,
+        pasted: impl std::future::Future<Output = Option<String>> + Send,
+    ) -> Result<ClaudeSubscriptionStatus, ClaudeSubscriptionError> {
+        login::complete(self, Box::pin(pasted)).await
     }
 }
 

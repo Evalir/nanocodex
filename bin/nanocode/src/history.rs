@@ -1,11 +1,13 @@
 use std::{fs::OpenOptions, io::Write, path::Path};
 
 pub fn recordable(entry: &str) -> bool {
-    entry
-        .trim_start()
-        .strip_prefix('/')
-        .and_then(|command| command.split_whitespace().next())
-        != Some("login")
+    !matches!(
+        entry
+            .trim_start()
+            .strip_prefix('/')
+            .and_then(|command| command.split_whitespace().next()),
+        Some("login" | "provider")
+    )
 }
 
 pub fn load(path: &Path) -> Vec<String> {

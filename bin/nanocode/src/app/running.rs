@@ -66,6 +66,7 @@ pub(super) fn run(
             resumable: None,
             computer_use_notice: None,
             codex_callbacks: None,
+            claude_callbacks: None,
             google_codes: None,
             session_started: false,
             tx,

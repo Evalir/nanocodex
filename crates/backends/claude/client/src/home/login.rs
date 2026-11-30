@@ -29,25 +29,41 @@ pub(super) fn start() -> ClaudeAuthFuture<'static, Result<ClaudeHomeLogin, Claud
 }
 
 #[inline(never)]
-pub(super) fn complete(
+pub(super) fn complete<'a>(
     this: ClaudeHomeLogin,
-) -> ClaudeAuthFuture<'static, Result<ClaudeSubscriptionStatus, ClaudeSubscriptionError>> {
+    pasted: ClaudeAuthFuture<'a, Option<String>>,
+) -> ClaudeAuthFuture<'a, Result<ClaudeSubscriptionStatus, ClaudeSubscriptionError>> {
     Box::pin(async move {
         let remaining = Duration::from_millis(this.expires_at.saturating_sub(now()));
-        let (mut stream, target) = nanocode_platform::timeout(remaining, callback(&this.listener))
-            .await
-            .map_err(|_| ClaudeSubscriptionError::LoginRequired)?
-            .map_err(|_| ClaudeSubscriptionError::Host)?;
-        let result = this
-            .subscription
-            .complete_login(&format!("{}{target}", this.origin))
-            .await;
-        reply(
-            &mut stream,
-            200,
-            if result.is_ok() { SIGNED_IN } else { FAILED },
-        )
-        .await;
-        result
+        let received = nanocode_platform::timeout(remaining, async {
+            nanocode_sync::select! {
+                callback = callback(&this.listener) => callback.map(|(stream, target)| Received::Browser(stream, target)),
+                Some(url) = pasted => Ok(Received::Pasted(url)),
+            }
+        })
+        .await
+        .map_err(|_| ClaudeSubscriptionError::LoginRequired)?
+        .map_err(|_| ClaudeSubscriptionError::Host)?;
+        match received {
+            Received::Browser(mut stream, target) => {
+                let result = this
+                    .subscription
+                    .complete_login(&format!("{}{target}", this.origin))
+                    .await;
+                reply(
+                    &mut stream,
+                    200,
+                    if result.is_ok() { SIGNED_IN } else { FAILED },
+                )
+                .await;
+                result
+            }
+            Received::Pasted(url) => this.subscription.complete_login(&url).await,
+        }
     })
+}
+
+enum Received {
+    Browser(TcpStream, String),
+    Pasted(String),
 }

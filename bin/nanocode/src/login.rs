@@ -17,10 +17,8 @@ impl App {
             .split_once(char::is_whitespace)
             .unwrap_or((argument.trim(), ""));
         match provider {
-            "codex" | "chatgpt" | "openai" => self.login_codex(rest.trim()),
-            "claude" | "anthropic" => {
-                nanocode_platform::spawn_task(claude(tx));
-            }
+            "codex" | "chatgpt" | "openai" => self.login_pasting(Pasting::Codex, rest.trim()),
+            "claude" | "anthropic" => self.login_pasting(Pasting::Claude, rest.trim()),
             "tempo" => {
                 nanocode_platform::spawn_task(tempo(tx));
             }
@@ -66,32 +64,42 @@ impl App {
         }
     }
 
-    fn login_codex(&mut self, callback: &str) {
-        let waiting = self.codex_callbacks.as_ref().and_then(WeakSender::upgrade);
+    fn login_pasting(&mut self, login: Pasting, callback: &str) {
+        let pending = match login {
+            Pasting::Codex => &mut self.codex_callbacks,
+            Pasting::Claude => &mut self.claude_callbacks,
+        };
+        let waiting = pending.as_ref().and_then(WeakSender::upgrade);
+        let (name, command) = (login.name(), login.command());
         match (waiting, callback.is_empty()) {
             (Some(callbacks), false) => {
                 if callbacks.try_send(callback.to_owned()).is_err() {
                     self.notice(
                         NoticeLevel::Info,
-                        "ChatGPT sign-in is processing a callback",
+                        format!("{name} sign-in is processing a callback"),
                     );
                 }
             }
             (Some(_), true) => self.notice(
                 NoticeLevel::Info,
-                "ChatGPT sign-in is already running. Finish it in the browser or paste the \
-                 callback URL with /login codex URL.",
+                format!(
+                    "{name} sign-in is already running. Finish it in the browser or paste the \
+                     callback URL with {command} URL."
+                ),
             ),
             (None, false) => self.notice(
                 NoticeLevel::Info,
-                "Start a ChatGPT sign-in with /login codex before pasting a callback URL.",
+                format!("Start a {name} sign-in with {command} before pasting a callback URL."),
             ),
             (None, true) => {
                 let (sender, receiver) = channel(1);
-                self.codex_callbacks = Some(sender.downgrade());
+                *pending = Some(sender.downgrade());
                 let tx = self.tx.clone();
                 nanocode_platform::spawn_task(async move {
-                    codex(tx, receiver).await;
+                    match login {
+                        Pasting::Codex => codex(tx, receiver).await,
+                        Pasting::Claude => claude(tx, receiver).await,
+                    }
                     drop(sender);
                 });
             }
@@ -201,6 +209,37 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Pasting {
+    Codex,
+    Claude,
+}
+
+impl Pasting {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "ChatGPT",
+            Self::Claude => "Claude",
+        }
+    }
+
+    const fn command(self) -> &'static str {
+        match self {
+            Self::Codex => "/login codex",
+            Self::Claude => "/login claude",
+        }
+    }
+
+    fn instructions(self, url: &str) -> String {
+        format!(
+            "{}\nIf the browser cannot connect to localhost after sign-in, copy its address and \
+             paste it here with {} URL.",
+            browse(&format!("{} sign-in", self.name()), url),
+            self.command()
+        )
+    }
+}
+
 async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let path = match chatgpt_auth_file() {
@@ -211,15 +250,9 @@ async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
         Ok(login) => login,
         Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
     };
-    let url = login.authorization_url();
-    let opened = !crate::extras::over_ssh() && crate::extras::open_url(url);
-    let browser = browser_notice("ChatGPT sign-in", url, opened);
     notice(
         NoticeLevel::Info,
-        format!(
-            "{browser}\nIf the browser cannot connect to localhost after sign-in, \
-             copy its address and paste it here with /login codex URL."
-        ),
+        Pasting::Codex.instructions(login.authorization_url()),
     );
     match login
         .complete_with_paste(async move { callbacks.recv().await })
@@ -236,7 +269,7 @@ async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
     }
 }
 
-async fn claude(tx: UnboundedSender<AppEvent>) {
+async fn claude(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let login = match ClaudeHomeLogin::start().await {
         Ok(login) => login,
@@ -244,9 +277,12 @@ async fn claude(tx: UnboundedSender<AppEvent>) {
     };
     notice(
         NoticeLevel::Info,
-        browse("Claude sign-in", login.authorization_url()),
+        Pasting::Claude.instructions(login.authorization_url()),
     );
-    match login.complete().await {
+    match login
+        .complete_with_paste(async move { callbacks.recv().await })
+        .await
+    {
         Ok(ClaudeSubscriptionStatus::Authenticated { .. }) => {
             notice(NoticeLevel::Info, "signed in to Claude".to_owned());
         }
@@ -368,8 +404,16 @@ async fn account(tx: UnboundedSender<AppEvent>) {
     );
 }
 
+pub(crate) fn opens_browser(no_browser: bool) -> bool {
+    !no_browser && !crate::extras::over_ssh()
+}
+
 pub(crate) fn browse(page: &str, url: &str) -> String {
-    browser_notice(page, url, crate::extras::open_url(url))
+    browse_if(page, url, opens_browser(false))
+}
+
+pub(crate) fn browse_if(page: &str, url: &str, open: bool) -> String {
+    browser_notice(page, url, open && crate::extras::open_url(url))
 }
 
 pub(crate) fn browser_notice(page: &str, url: &str, opened: bool) -> String {
