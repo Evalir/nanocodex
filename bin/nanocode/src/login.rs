@@ -262,7 +262,7 @@ async fn tempo(tx: UnboundedSender<AppEvent>) {
     notice(
         NoticeLevel::Info,
         format!(
-            "{}; check that it shows {}",
+            "{}\nCheck that it shows {}",
             browse("Tempo ID sign-in", login.verification_url()),
             login.user_code()
         ),
@@ -285,7 +285,7 @@ async fn opencode(tx: UnboundedSender<AppEvent>) {
     notice(
         NoticeLevel::Info,
         format!(
-            "{}; check that it shows {}",
+            "{}\nCheck that it shows {}",
             browse("OpenCode sign-in", login.url()),
             login.user_code()
         ),
@@ -309,7 +309,7 @@ async fn fund(tx: UnboundedSender<AppEvent>, amount: String) {
     notice(
         NoticeLevel::Info,
         format!(
-            "{}; MACH bought there goes to the Tempo account {account}, and nanocode pays with it once it arrives",
+            "{}\nMACH bought there goes to the Tempo account {account}, and nanocode pays with it once it arrives",
             browse("the Tempo ID deposit page", &url)
         ),
     );
@@ -325,14 +325,18 @@ async fn account(tx: UnboundedSender<AppEvent>) {
     };
     notice(
         NoticeLevel::Info,
-        format!("{}; {held}", browse("Tempo ID", tempo_id::TEMPO_ID_URL)),
+        format!("{}\n{held}", browse("Tempo ID", tempo_id::TEMPO_ID_URL)),
     );
 }
 
 pub(crate) fn browse(page: &str, url: &str) -> String {
-    if crate::extras::open_url(url) {
-        format!("opened {page} in your browser; if it did not appear, visit {url}")
+    browser_notice(page, url, crate::extras::open_url(url))
+}
+
+pub(crate) fn browser_notice(page: &str, url: &str, opened: bool) -> String {
+    if opened {
+        format!("Opened {page} in your browser. If it did not appear, visit\n{url}")
     } else {
-        format!("visit {url} for {page}")
+        format!("Visit this URL for {page}\n{url}")
     }
 }

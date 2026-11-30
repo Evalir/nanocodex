@@ -263,12 +263,10 @@ fn piped_adc_login(
             } else if line.starts_with("https://") {
                 let text = match console {
                     true => format!(
-                        "{}, then paste the verification code it shows with /login vertex CODE",
+                        "{}\nThen paste the verification code it shows with /login vertex CODE",
                         crate::login::browse(SIGN_IN_PAGE, line)
                     ),
-                    false => format!(
-                        "opened {SIGN_IN_PAGE} in your browser; if it did not appear, visit {line}"
-                    ),
+                    false => crate::login::browser_notice(SIGN_IN_PAGE, line, true),
                 };
                 drop(events.send(AppEvent::Notice(NoticeLevel::Info, text)));
             } else if line.starts_with("ERROR") {

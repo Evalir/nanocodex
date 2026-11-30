@@ -418,7 +418,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
 async fn opencode_login() -> Result<()> {
     let login = opencode_console::DeviceLogin::start().await?;
     eprintln!(
-        "{}; check that it shows {}",
+        "{}\nCheck that it shows {}",
         login::browse("OpenCode sign-in", login.url()),
         login.user_code()
     );
