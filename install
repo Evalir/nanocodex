@@ -111,7 +111,12 @@ fishline="contains -- \"$bin\" \$PATH; or set -gx PATH \"$bin\" \$PATH"
 configured=
 changed=
 profile() {
-  if grep -qsF -e "$envline" -e "$legacy" "$1"; then
+  if grep -qsxF "$legacy" "$1"; then
+    old="$legacy" new="$envline" awk '{ print ($0 == ENVIRON["old"] ? ENVIRON["new"] : $0) }' "$1" > "$tmp/profile"
+    cat "$tmp/profile" > "$1"
+    echo "nanocode: updated the PATH line in $1" >&2
+    configured=1 changed=1
+  elif grep -qsF "$envline" "$1"; then
     configured=1
   elif [ -f "$1" ] || [ "$shell" = "${2:-}" ]; then
     printf '\n%s\n' "$envline" >> "$1"
@@ -125,6 +130,7 @@ if [ -z "${NANOCODE_NO_MODIFY_PATH:-}" ]; then
   profile "$HOME/.profile"
   profile "$HOME/.bash_profile"
   profile "$HOME/.bashrc" bash
+  profile "${ZDOTDIR:-$HOME}/.zprofile" zsh
   profile "${ZDOTDIR:-$HOME}/.zshrc" zsh
   if [ "$shell" = fish ] || command -v fish >/dev/null 2>&1 || [ -d "$fishdir" ]; then
     if [ "$(cat "$fishdir/conf.d/nanocode.fish" 2>/dev/null)" != "$fishline" ]; then
