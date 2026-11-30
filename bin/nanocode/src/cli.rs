@@ -1,4 +1,9 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use nanocode_arguments::{self as arguments, Alias, Argument, Choice, Group, Matches, Parser};
 use nanocode_observability::ObservabilityOutputArgs;
@@ -854,7 +859,22 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
 
 impl Cli {
     pub fn parse() -> Self {
-        Self::from_matches(&COMMAND.parse())
+        match COMMAND.parse_from(std::env::args_os()) {
+            Ok(matches) => Self::from_matches(&matches),
+            Err(error) => {
+                let _ = error.print();
+                if error.use_stderr()
+                    && let Some(netcat) = netcat()
+                {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "this nc is nanocode; netcat is {}",
+                        netcat.display()
+                    );
+                }
+                std::process::exit(error.exit_code())
+            }
+        }
     }
 
     pub fn from_matches(matches: &Matches) -> Self {
@@ -1261,6 +1281,20 @@ impl GatewayArgs {
             identity_attestation: listed(matches, "identity_attestation"),
         }
     }
+}
+
+fn netcat() -> Option<PathBuf> {
+    let invoked = std::env::args_os().next()?;
+    if Path::new(&invoked).file_stem() != Some(OsStr::new("nc")) {
+        return None;
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join("nc"))
+        .find(|candidate| {
+            std::fs::canonicalize(candidate).is_ok_and(|resolved| {
+                resolved.is_file() && resolved.file_name() != Some(OsStr::new("nanocode"))
+            })
+        })
 }
 
 fn listed(matches: &Matches, id: &str) -> Vec<String> {
