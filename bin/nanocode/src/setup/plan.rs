@@ -33,13 +33,11 @@ pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<Str
     let login = PlanLogin::new(client, format!("{origin}{PLAN_CALLBACK_PATH}"))?;
     let url = login.authorization_url()?;
     let opened = open_browser && crate::extras::open_url(&url);
-    report.say(if opened {
-        format!(
-            "opened the Google AI plan sign-in in your browser; if it did not appear, visit {url}"
-        )
-    } else {
-        format!("visit {url} to sign in to the Google AI plan")
-    });
+    report.say(crate::login::browser_notice(
+        "the Google AI plan sign-in",
+        &url,
+        opened,
+    ));
     let received = receive(report, &listener, open_browser).await;
     report.release_codes();
     let (stream, callback) = match received? {

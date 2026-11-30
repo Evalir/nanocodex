@@ -16,11 +16,11 @@ pub(super) async fn login(report: &mut Report, open_browser: bool) -> Result<Str
     let login = SubscriptionLogin::new(SUBSCRIPTION_REDIRECT_URI.to_owned())?;
     let url = login.authorization_url()?;
     let opened = open_browser && crate::extras::open_url(&url);
-    report.say(if opened {
-        format!("opened Antigravity subscription sign-in in your browser; if it did not appear, visit {url}")
-    } else {
-        format!("visit {url} for Antigravity subscription sign-in")
-    });
+    report.say(crate::login::browser_notice(
+        "Antigravity subscription sign-in",
+        &url,
+        opened,
+    ));
     let callback = receive(report).await;
     report.release_codes();
     let callback = callback?;
