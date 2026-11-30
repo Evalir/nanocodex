@@ -1,4 +1,4 @@
-pub const COMMANDS: [(&str, &str); 38] = [
+pub const COMMANDS: [(&str, &str); 39] = [
     (
         "/model",
         "choose the model, thinking and speed for a new thread; tempo/<model> runs on the Tempo gateway; /default saves them for every new session",
@@ -18,6 +18,10 @@ pub const COMMANDS: [(&str, &str); 38] = [
         "open the side pane: a forked side thread that never interrupts the turn; /btw agent|stop #id for its subagents",
     ),
     ("/resume", "resume a saved session"),
+    (
+        "/sessions",
+        "list this workspace's saved sessions to resume one",
+    ),
     (
         "/login",
         "sign in with ChatGPT, Claude, Google (Antigravity subscription), Vertex AI or Tempo ID: /login codex|claude|google|antigravity|vertex|tempo; explicit Google API key, gateway and Vertex configuration is preserved",
