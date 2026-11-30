@@ -309,6 +309,7 @@ pub struct App {
     pub(crate) home: PathBuf,
     pub(crate) finder: Option<crate::extras::Finder>,
     pub(crate) finder_dismissed: Option<usize>,
+    pub(crate) command_choice: Option<crate::commands::Choice>,
     pub(crate) workspace_files: Option<Vec<String>>,
     pub(crate) files_loading: bool,
     pub(crate) attachments: Vec<PathBuf>,
@@ -2172,6 +2173,9 @@ impl App {
                 _ => {}
             }
         }
+        if self.command_popup_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('c')
                 if control && self.panes.side_active() && self.composer.is_empty() =>
@@ -2287,14 +2291,7 @@ impl App {
                 self.toggle_pane();
             }
             KeyCode::Tab
-                if self.composer.text().starts_with('/') && !self.composer.text().contains(' ') =>
-            {
-                if let Some(command) = crate::commands::complete(
-                    self.composer.text(),
-                    self.host.config.clients.panel_command(),
-                ) {
-                    self.composer.set_text(format!("{command} "));
-                }
+                if self.composer.text().starts_with('/') && !self.composer.text().contains(' ') => {
             }
             KeyCode::Tab if self.complete_agent_argument() => {}
             KeyCode::Tab if busy && !self.composer.text().trim().is_empty() => {
@@ -2312,9 +2309,63 @@ impl App {
                     self.finder = None;
                     self.submit(text, false);
                 }
-                ComposerAction::Edited | ComposerAction::Moved => self.update_finder(),
+                ComposerAction::Edited => {
+                    self.command_choice = None;
+                    self.update_finder();
+                }
+                ComposerAction::Moved => self.update_finder(),
                 ComposerAction::Ignored => {}
             },
+        }
+    }
+
+    fn command_popup_key(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.is_empty()
+            || !matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter
+            )
+        {
+            return false;
+        }
+        let Some(crate::commands::Popup::Choices {
+            mut candidates,
+            selected,
+        }) = self.command_popup()
+        else {
+            return false;
+        };
+        match (key.code, selected) {
+            (KeyCode::Up | KeyCode::Down, _) if !self.composer.history().is_browsing() => {
+                let count = candidates.len();
+                let index = match (selected, key.code == KeyCode::Down) {
+                    (Some(index), true) => (index + 1) % count,
+                    (Some(index), false) => (index + count - 1) % count,
+                    (None, true) => 0,
+                    (None, false) => count - 1,
+                };
+                self.choose_command(&candidates[index]);
+                true
+            }
+            (KeyCode::Tab, Some(index)) => {
+                self.composer
+                    .set_text(candidates.swap_remove(index).completion);
+                true
+            }
+            (KeyCode::Enter, Some(index)) => {
+                let text = candidates
+                    .swap_remove(index)
+                    .completion
+                    .trim_end()
+                    .to_owned();
+                drop(self.composer.take());
+                self.composer.history_mut().push(text.clone());
+                self.quit_armed = None;
+                self.finder = None;
+                self.submit(text, false);
+                true
+            }
+            _ => false,
         }
     }
 

@@ -19,12 +19,13 @@ use nanocode_tui::{
 
 use crate::{
     app::{App, Overlay, TurnState},
+    commands::Popup,
     focus::{Scope, SubagentView},
 };
 
 pub const STATUS_VISIBLE: Duration = Duration::from_secs(4);
 
-pub const BINDINGS: [Binding; 38] = [
+pub const BINDINGS: [Binding; 39] = [
     Binding {
         keys: "enter",
         action: "send · steer into the running turn",
@@ -60,6 +61,10 @@ pub const BINDINGS: [Binding; 38] = [
     Binding {
         keys: "alt+u / alt+up",
         action: "take back the latest queued or steer message",
+    },
+    Binding {
+        keys: "/command",
+        action: "commands: up / down selects, tab completes, enter runs",
     },
     Binding {
         keys: "@path",
@@ -615,63 +620,86 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
 }
 
 fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &mut Canvas<'_>) {
-    let text = app.composer.text();
-    if app.overlay.is_some() || !text.starts_with('/') || text.contains('\n') {
+    let Some(popup) = app.command_popup() else {
         return;
-    }
-    let theme = &app.theme;
-    let matches = if text.contains(' ') {
-        app.agent_argument_candidates(text).unwrap_or_default()
-    } else {
-        crate::commands::matching(text, app.host.config.clients.panel_command())
-            .map(|(command, description)| (command.to_owned(), description.to_owned()))
-            .collect::<Vec<_>>()
     };
-    if matches.is_empty() {
-        return;
-    }
-    let _span =
-        nanocode_trace::info_span!(target: TUI_TARGET, "nc.commands.render", matches = matches.len())
-            .entered();
-    let height = u16::try_from(matches.len())
-        .unwrap_or(u16::MAX)
-        .min(transcript_area.height);
+    let theme = &app.theme;
+    let width = usize::from(composer_area.width);
+    let lines = match popup {
+        Popup::Usage {
+            command,
+            usage,
+            about,
+        } => {
+            let mut line = Line::from(vec![
+                Span::styled(
+                    format!("  {command} "),
+                    Style::default()
+                        .fg(theme.accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{usage}  "), Style::default().fg(theme.text())),
+            ]);
+            let about = nanocode_tui::unicode::ellipsize(about, width.saturating_sub(line.width()));
+            line.push_span(Span::styled(about, Style::default().fg(theme.muted())));
+            vec![line]
+        }
+        Popup::Choices {
+            candidates,
+            selected,
+        } => {
+            let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.commands.render", matches = candidates.len()).entered();
+            let rows = candidates
+                .len()
+                .min(usize::from(transcript_area.height.saturating_sub(1)));
+            let offset = selected.map_or(0, |index| (index + 1).saturating_sub(rows));
+            let mut lines = vec![Line::styled(
+                "  ↑↓ select · tab complete · enter run",
+                Style::default().fg(theme.muted()),
+            )];
+            lines.extend(
+                candidates
+                    .into_iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(rows)
+                    .map(|(index, candidate)| {
+                        let chosen = selected == Some(index);
+                        let label = format!("{:<12}", candidate.label);
+                        let detail = nanocode_tui::unicode::ellipsize(
+                            &candidate.detail,
+                            width.saturating_sub(2 + nanocode_tui::unicode::width(&label)),
+                        );
+                        let style = if chosen {
+                            Style::default()
+                                .fg(theme.accent())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text())
+                        };
+                        Line::from(vec![
+                            Span::styled(
+                                if chosen { "› " } else { "  " },
+                                Style::default().fg(theme.accent()),
+                            ),
+                            Span::styled(label, style),
+                            Span::styled(detail, Style::default().fg(theme.muted())),
+                        ])
+                    }),
+            );
+            lines
+        }
+    };
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let popup = Rect {
         x: composer_area.x,
-        y: composer_area.y.saturating_sub(height + 1),
+        y: composer_area.y.saturating_sub(height),
         width: composer_area.width,
-        height: height + 1,
+        height,
     };
-    let lines = matches
-        .into_iter()
-        .enumerate()
-        .map(|(index, (command, description))| {
-            let command = format!("  {command:<12}");
-            let description = nanocode_tui::unicode::ellipsize(
-                &description,
-                usize::from(popup.width).saturating_sub(nanocode_tui::unicode::width(&command)),
-            );
-            let style = if index == 0 {
-                Style::default()
-                    .fg(theme.accent())
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text())
-            };
-            Line::from(vec![
-                Span::styled(command, style),
-                Span::styled(description, Style::default().fg(theme.muted())),
-            ])
-        })
-        .collect::<Vec<_>>();
     let buffer = frame.buffer_mut();
     Clear.render(popup, buffer);
-    let mut all = vec![Line::styled(
-        "  tab to complete",
-        Style::default().fg(theme.muted()),
-    )];
-    all.extend(lines);
-    Paragraph::new(all).render(popup, buffer);
+    Paragraph::new(lines).render(popup, buffer);
 }
 
 fn spinning(style: Style, rest: impl IntoIterator<Item = Span<'static>>) -> Line<'static> {

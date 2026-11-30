@@ -44,6 +44,7 @@ pub(super) fn run(
             home: launch.home.clone(),
             finder: None,
             finder_dismissed: None,
+            command_choice: None,
             workspace_files: None,
             files_loading: false,
             attachments: Vec::new(),

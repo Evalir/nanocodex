@@ -12,6 +12,7 @@ use nanocode_tui::{
 
 use crate::{
     app::{App, AppEvent, DIFF_PREVIEW_LINES, TOOL_PREVIEW_LINES, subagent_status},
+    commands::Candidate,
     events::{EventMapper, subagent_prompt_display},
     side::SIDE_AGENT,
 };
@@ -486,17 +487,21 @@ impl App {
         }
     }
 
-    pub(crate) fn agent_argument_candidates(&self, text: &str) -> Option<Vec<(String, String)>> {
+    pub(crate) fn agent_argument_candidates(&self, text: &str) -> Option<Vec<Candidate>> {
         let subcommands = self.btw_subcommands(text);
         if !subcommands.is_empty() {
             return Some(
                 subcommands
                     .into_iter()
-                    .map(|(name, description)| (format!("/btw {name}"), description.to_owned()))
+                    .map(|(name, description)| Candidate {
+                        label: format!("/btw {name}").into(),
+                        detail: description.into(),
+                        completion: format!("/btw {name} "),
+                    })
                     .collect(),
             );
         }
-        let (scope, _, partial) = agent_argument(text)?;
+        let (scope, command, partial) = agent_argument(text)?;
         let partial = partial.trim_start_matches('#').to_ascii_lowercase();
         let candidates = self
             .listed_agents(scope)
@@ -514,7 +519,11 @@ impl App {
                     .find(|node| node.id == key)
                     .map(|node| format!("{role} · {}", node.status.label()))
                     .unwrap_or(role);
-                (format!("#{id}"), detail)
+                Candidate {
+                    label: format!("#{id}").into(),
+                    detail: detail.into(),
+                    completion: format!("{command} #{id}"),
+                }
             })
             .collect::<Vec<_>>();
         (!candidates.is_empty()).then_some(candidates)
@@ -539,7 +548,7 @@ impl App {
             None => self
                 .agent_argument_candidates(&text)
                 .and_then(|candidates| candidates.into_iter().next())
-                .and_then(|(key, _)| key.trim_start_matches('#').parse::<u64>().ok())
+                .and_then(|candidate| candidate.label.trim_start_matches('#').parse::<u64>().ok())
                 .map(AgentId::new),
         };
         match next {
