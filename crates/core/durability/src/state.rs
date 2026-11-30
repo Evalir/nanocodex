@@ -1103,6 +1103,7 @@ impl Default for JournalState {
 
 impl JournalState {
     pub const NEWEST_FORMAT: u8 = PAGED_STATE_FORMAT;
+    pub const CONVERSION_WRITE_BYTES: usize = RECEIPT_PAGE * crate::payload::INLINE_BYTES;
 
     #[must_use]
     pub fn state_formats() -> Vec<(u8, Option<&'static str>)> {
@@ -1529,6 +1530,7 @@ impl JournalState {
         if !converts || self.sealed.is_empty() {
             return Ok(false);
         }
+        let from = self.staged.len();
         let mut frontiers = self.sealed.levels.clone();
         let mut leaves = std::collections::HashMap::new();
         loop {
@@ -1657,7 +1659,62 @@ impl JournalState {
         self.steers_indexed = true;
         self.layout = Layout::Paged(paged);
         self.write_spine(top)?;
+        self.put_converted(store, state_id, read, from).await?;
         Ok(true)
+    }
+
+    async fn put_converted(
+        &mut self,
+        store: &mut dyn crate::StateStore,
+        state_id: &str,
+        read: &mut std::collections::HashSet<String>,
+        from: usize,
+    ) -> Result<()> {
+        let pages = self.staged.split_off(from);
+        let size = |record: &StoreRecord| record.key.len() + record.value.len();
+        let bytes: usize = pages.iter().map(size).sum();
+        if bytes <= Self::CONVERSION_WRITE_BYTES
+            || crate::sim::mutated(crate::sim::Mutation::ConversionOneWrite)
+        {
+            self.staged.extend(pages);
+            return Ok(());
+        }
+        let mut batches: Vec<(usize, Vec<StoreRecord>)> = Vec::new();
+        for page in pages {
+            let page_bytes = size(&page);
+            if page_bytes > Self::CONVERSION_WRITE_BYTES {
+                return Err(Error::InvalidState(format!(
+                    "converted receipt page {} holds {page_bytes} bytes, over the {} byte conversion write",
+                    page.key,
+                    Self::CONVERSION_WRITE_BYTES
+                )));
+            }
+            match batches.last_mut() {
+                Some((held, batch)) if *held + page_bytes <= Self::CONVERSION_WRITE_BYTES => {
+                    *held += page_bytes;
+                    batch.push(page);
+                }
+                _ => batches.push((page_bytes, vec![page])),
+            }
+        }
+        let mut batches = batches.into_iter().map(|(_, batch)| batch);
+        let mut put = false;
+        while let Some(batch) = batches.next() {
+            if !store.put_records(state_id, &batch).await? {
+                if put {
+                    return Err(Error::InvalidState(
+                        "the store stopped taking records ahead of the head during a conversion"
+                            .to_owned(),
+                    ));
+                }
+                self.staged.extend(batch);
+                self.staged.extend(batches.flatten());
+                return Ok(());
+            }
+            put = true;
+            read.extend(batch.into_iter().map(|page| page.key));
+        }
+        Ok(())
     }
 
     fn archive_index(&self) -> SealedIndex {

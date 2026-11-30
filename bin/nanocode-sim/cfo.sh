@@ -548,6 +548,7 @@ default_table='
 1 canary_formats_spine_one_by_one canary:8 --scenario formats --mutation spine_one_by_one
 1 canary_formats_conversion_drops_id canary:8 --scenario formats --mutation conversion_drops_id
 1 canary_formats_conversion_repeats canary:8 --scenario formats --mutation conversion_repeats
+1 canary_formats_conversion_one_write canary:8 --scenario formats --mutation conversion_one_write
 1 canary_memory_step_transient_alloc canary:8:8 --scenario memory --mutation step_transient_alloc
 1 canary_memory_model_out_inline canary:2:2 --scenario memory --mutation model_out_inline
 1 canary_memory_budget_overrun canary:1:1 --scenario memory --mutation budget_overrun

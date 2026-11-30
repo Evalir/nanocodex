@@ -1,9 +1,13 @@
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use nanocode_durability::MemoryStore;
 use nanocode_durability_core::{
-    EncodedPayload, JournalState, OwnerId, OwnerToken, RetainedCheckpoint, StateStore, Transition,
-    sim as durability_sim,
+    EncodedPayload, JournalState, OwnedState, OwnerId, OwnerToken, RetainedCheckpoint, StateStore,
+    StoreError, StoreFuture, StoreRecord, StoredState, Transition, sim as durability_sim,
 };
 
 use super::FormatsStats;
@@ -23,9 +27,100 @@ const SPINE_BATCHES: u64 = 1;
 const DESCENT_BATCHES: u64 = 2;
 const CONVERTED: u64 = FANOUT * FANOUT + POINTS[0];
 const CONTINUED: u64 = 2 * FANOUT * FANOUT + FANOUT;
+const PACED: u64 = 30_000;
+const PACED_FORMAT: u8 = 9;
+
+struct Metered {
+    store: MemoryStore,
+    ahead: HashMap<String, String>,
+    widest: u64,
+    written: u64,
+}
+
+impl Metered {
+    fn wrote(&mut self, bytes: usize) {
+        let bytes = bytes as u64;
+        self.widest = self.widest.max(bytes);
+        self.written += bytes;
+    }
+}
+
+fn record_bytes(records: &[StoreRecord]) -> usize {
+    records
+        .iter()
+        .map(|record| record.key.len() + record.value.len())
+        .sum()
+}
+
+impl StateStore for Metered {
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        Box::pin(async move {
+            let stored = self.store.read_record(state_id, key).await?;
+            Ok(stored.or_else(|| self.ahead.get(key).cloned()))
+        })
+    }
+
+    fn read_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        keys: &'a [String],
+    ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
+        Box::pin(async move {
+            let stored = self.store.read_records(state_id, keys).await?;
+            Ok(stored
+                .into_iter()
+                .zip(keys)
+                .map(|(value, key)| value.or_else(|| self.ahead.get(key).cloned()))
+                .collect())
+        })
+    }
+
+    fn peek<'a>(&'a mut self, state_id: &'a str) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        self.store.peek(state_id)
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.store.acquire(state_id, owner_id)
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.wrote(payload.len() + record_bytes(records));
+        self.store
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        _state_id: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.wrote(record_bytes(records));
+        self.ahead.extend(
+            records
+                .iter()
+                .map(|record| (record.key.clone(), record.value.to_string())),
+        );
+        Box::pin(async { Ok(true) })
+    }
+}
 
 struct Live {
-    store: MemoryStore,
+    store: Metered,
     owner: OwnerToken,
     journal: JournalState,
     steers: Vec<String>,
@@ -68,7 +163,12 @@ async fn open(rng: &mut Rng, turns: u64) -> Result<Live, String> {
         .map_err(|error| format!("sealed head: the state is acquired: {error}"))?
         .owner;
     let mut live = Live {
-        store,
+        store: Metered {
+            store,
+            ahead: HashMap::new(),
+            widest: 0,
+            written: 0,
+        },
         owner,
         journal: JournalState::default(),
         steers: Vec::new(),
@@ -420,6 +520,85 @@ async fn converted(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String
     dedupes(rng, &mut live, CONTINUED, stats).await
 }
 
+async fn sealed(live: &mut Live, number: u64) -> Result<(), String> {
+    let operation_id = format!("op-{number}");
+    write(
+        live,
+        Transition::OperationAccepted {
+            operation_id: operation_id.clone(),
+            input: encoded(format!("input {number}"))?,
+        },
+    )
+    .await?;
+    write(
+        live,
+        Transition::OperationCompleted {
+            operation_id,
+            checkpoint: encoded(format!("checkpoint {number}"))?,
+            output: encoded(format!("output {number}"))?,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn paced(rng: &mut Rng, stats: &mut FormatsStats) -> Result<(), String> {
+    durability_sim::release_state_formats(false);
+    let mut live = open(rng, 0).await?;
+    live.journal
+        .write_format(PACED_FORMAT)
+        .map_err(|error| format!("sealed head: format {PACED_FORMAT} is written: {error}"))?;
+    for number in 0..PACED {
+        sealed(&mut live, number).await?;
+    }
+    let legacy = live.journal.format();
+    durability_sim::release_state_formats(true);
+    live.journal = cold(&mut live).await?;
+    if !live.journal.receipts_exclude(&format!("op-{PACED}")) {
+        hydrate(&mut live).await?;
+    }
+    live.store.widest = 0;
+    live.store.written = 0;
+    turn(rng, &mut live, PACED).await?;
+    let (widest, written) = (live.store.widest, live.store.written);
+    stats.paced_write_bytes = stats.paced_write_bytes.max(widest);
+    stats.paced_converted_bytes = stats.paced_converted_bytes.max(written);
+    let bound = JournalState::CONVERSION_WRITE_BYTES as u64;
+    if live.journal.format() != JournalState::NEWEST_FORMAT || widest > bound {
+        return Err(format!(
+            "sealed head: converting a format {legacy} state of {PACED} sealed operations leaves format {} and writes {widest} of its {written} bytes in one write, over the {bound} byte conversion write",
+            live.journal.format()
+        ));
+    }
+    let sealed = PACED + 1;
+    let mut trips = 0;
+    for operation_id in ["op-0".to_owned(), format!("op-{}", rng.below(PACED))] {
+        let (mut state, _, reads) = probe(&mut live, &operation_id).await?;
+        trips = trips.max(reads);
+        let again = state.apply_transition(
+            state.revision() + 1,
+            Transition::OperationAccepted {
+                operation_id: operation_id.clone(),
+                input: encoded(format!("again {operation_id}"))?,
+            },
+        );
+        if again.is_ok() || !state.receipts_exclude(&operation_id) {
+            return Err(format!(
+                "sealed head: sealed operation {operation_id} is not refused from a cold probe after converting {sealed} sealed operations"
+            ));
+        }
+    }
+    let fresh = format!("fresh-{sealed}");
+    let (state, _, reads) = probe(&mut live, &fresh).await?;
+    if !state.receipts_exclude(&fresh) || state.operation(&fresh).is_some() {
+        return Err(format!(
+            "sealed head: new operation {fresh} is not excluded from a cold probe after converting {sealed} sealed operations"
+        ));
+    }
+    stats.paced_round_trips = stats.paced_round_trips.max(trips.max(reads));
+    Ok(())
+}
+
 pub(super) fn sealed_head(
     seed: u64,
     rng: &mut Rng,
@@ -431,7 +610,10 @@ pub(super) fn sealed_head(
         let slot = Rc::clone(&slot);
         Box::pin(async move {
             let checked = match paged(rng, stats).await {
-                Ok(()) => converted(rng, stats).await,
+                Ok(()) => match converted(rng, stats).await {
+                    Ok(()) => paced(rng, stats).await,
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             };
             *slot.borrow_mut() = Some(checked);

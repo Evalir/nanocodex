@@ -60,10 +60,11 @@ pub enum FormatsMutation {
     SpineOneByOne,
     ConversionDropsId,
     ConversionRepeats,
+    ConversionOneWrite,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -80,6 +81,7 @@ impl FormatsMutation {
         Self::SpineOneByOne,
         Self::ConversionDropsId,
         Self::ConversionRepeats,
+        Self::ConversionOneWrite,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -106,6 +108,7 @@ impl FormatsMutation {
             Self::SpineOneByOne => "spine_one_by_one",
             Self::ConversionDropsId => "conversion_drops_id",
             Self::ConversionRepeats => "conversion_repeats",
+            Self::ConversionOneWrite => "conversion_one_write",
         }
     }
 
@@ -128,7 +131,8 @@ impl FormatsMutation {
             | Self::ProbeSkipsNode
             | Self::SpineOneByOne
             | Self::ConversionDropsId
-            | Self::ConversionRepeats => Rule::None,
+            | Self::ConversionRepeats
+            | Self::ConversionOneWrite => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -155,7 +159,8 @@ impl FormatsMutation {
             | Self::ProbeSkipsNode
             | Self::SpineOneByOne
             | Self::ConversionDropsId
-            | Self::ConversionRepeats => Gate::Deployed,
+            | Self::ConversionRepeats
+            | Self::ConversionOneWrite => Gate::Deployed,
         }
     }
 
@@ -179,6 +184,7 @@ impl FormatsMutation {
             Self::SpineOneByOne => durability_sim::Mutation::SpineOneByOne,
             Self::ConversionDropsId => durability_sim::Mutation::ConversionDropsId,
             Self::ConversionRepeats => durability_sim::Mutation::ConversionRepeats,
+            Self::ConversionOneWrite => durability_sim::Mutation::ConversionOneWrite,
         }
     }
 
@@ -203,6 +209,9 @@ pub struct FormatsStats {
     pub paged_probe_pages: u64,
     pub paged_round_trips: u64,
     pub converted_bytes: u64,
+    pub paced_write_bytes: u64,
+    pub paced_converted_bytes: u64,
+    pub paced_round_trips: u64,
 }
 
 impl FormatsStats {
@@ -225,6 +234,15 @@ impl FormatsStats {
         }
         if other.converted_bytes > self.converted_bytes {
             self.converted_bytes = other.converted_bytes;
+        }
+        if other.paced_write_bytes > self.paced_write_bytes {
+            self.paced_write_bytes = other.paced_write_bytes;
+        }
+        if other.paced_converted_bytes > self.paced_converted_bytes {
+            self.paced_converted_bytes = other.paced_converted_bytes;
+        }
+        if other.paced_round_trips > self.paced_round_trips {
+            self.paced_round_trips = other.paced_round_trips;
         }
     }
 }
