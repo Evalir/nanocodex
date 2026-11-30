@@ -172,10 +172,7 @@ fn detect() -> Result<Backend, String> {
     if (set("ZELLIJ").is_some() || set("ZELLIJ_SESSION_NAME").is_some()) && available("zellij") {
         return Ok(Backend::Zellij);
     }
-    if ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
-        .into_iter()
-        .any(|name| set(name).is_some())
-    {
+    if crate::extras::over_ssh() {
         return Err("over SSH only a tmux or Zellij session can open a sibling pane".to_owned());
     }
     if let Some(pane) = set("WEZTERM_PANE")

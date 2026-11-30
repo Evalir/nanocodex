@@ -329,6 +329,7 @@ pub struct App {
     pub(crate) unseen: Unseen,
     resumable: Option<String>,
     computer_use_notice: Option<String>,
+    pub(crate) codex_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
     pub(crate) google_codes: Option<nanocode_sync::mpsc::WeakUnboundedSender<String>>,
     pub(crate) session_started: bool,
     pub(crate) tx: UnboundedSender<AppEvent>,
@@ -869,6 +870,10 @@ impl App {
             .google_codes
             .as_ref()
             .is_some_and(|codes| codes.upgrade().is_some())
+            || self
+                .codex_callbacks
+                .as_ref()
+                .is_some_and(|callbacks| callbacks.upgrade().is_some())
         {
             return ProgramStatus::Blocked(Blocker::Auth);
         }

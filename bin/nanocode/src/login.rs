@@ -3,7 +3,7 @@ use nanocode::{
     codex::auth::{ChatGptLogin, chatgpt_auth_file},
 };
 use nanocode_mpp::tempo_id::{self, DeviceLogin};
-use nanocode_sync::mpsc::{UnboundedSender, unbounded_channel};
+use nanocode_sync::mpsc::{Receiver, UnboundedSender, WeakSender, channel, unbounded_channel};
 use nanocode_tui::transcript::NoticeLevel;
 
 use crate::app::{App, AppEvent};
@@ -17,9 +17,7 @@ impl App {
             .split_once(char::is_whitespace)
             .unwrap_or((argument.trim(), ""));
         match provider {
-            "codex" | "chatgpt" | "openai" => {
-                nanocode_platform::spawn_task(codex(tx));
-            }
+            "codex" | "chatgpt" | "openai" => self.login_codex(rest.trim()),
             "claude" | "anthropic" => {
                 nanocode_platform::spawn_task(claude(tx));
             }
@@ -65,6 +63,38 @@ impl App {
                 NoticeLevel::Info,
                 "usage: /login codex|claude|google|antigravity|google-ai-plan|vertex|tempo|opencode",
             ),
+        }
+    }
+
+    fn login_codex(&mut self, callback: &str) {
+        let waiting = self.codex_callbacks.as_ref().and_then(WeakSender::upgrade);
+        match (waiting, callback.is_empty()) {
+            (Some(callbacks), false) => {
+                if callbacks.try_send(callback.to_owned()).is_err() {
+                    self.notice(
+                        NoticeLevel::Info,
+                        "ChatGPT sign-in is processing a callback",
+                    );
+                }
+            }
+            (Some(_), true) => self.notice(
+                NoticeLevel::Info,
+                "ChatGPT sign-in is already running. Finish it in the browser or paste the \
+                 callback URL with /login codex URL.",
+            ),
+            (None, false) => self.notice(
+                NoticeLevel::Info,
+                "Start a ChatGPT sign-in with /login codex before pasting a callback URL.",
+            ),
+            (None, true) => {
+                let (sender, receiver) = channel(1);
+                self.codex_callbacks = Some(sender.downgrade());
+                let tx = self.tx.clone();
+                nanocode_platform::spawn_task(async move {
+                    codex(tx, receiver).await;
+                    drop(sender);
+                });
+            }
         }
     }
 
@@ -171,7 +201,7 @@ impl App {
     }
 }
 
-async fn codex(tx: UnboundedSender<AppEvent>) {
+async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let path = match chatgpt_auth_file() {
         Ok(path) => path,
@@ -181,11 +211,20 @@ async fn codex(tx: UnboundedSender<AppEvent>) {
         Ok(login) => login,
         Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
     };
+    let url = login.authorization_url();
+    let opened = !crate::extras::over_ssh() && crate::extras::open_url(url);
+    let browser = browser_notice("ChatGPT sign-in", url, opened);
     notice(
         NoticeLevel::Info,
-        browse("ChatGPT sign-in", login.authorization_url()),
+        format!(
+            "{browser}\nIf the browser cannot connect to localhost after sign-in, \
+             copy its address and paste it here with /login codex URL."
+        ),
     );
-    match login.complete().await {
+    match login
+        .complete_with_paste(async move { callbacks.recv().await })
+        .await
+    {
         Ok(status) => notice(
             NoticeLevel::Info,
             format!(

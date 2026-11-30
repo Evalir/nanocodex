@@ -165,15 +165,20 @@ impl ChatGptLogin {
     }
 
     pub async fn complete(self) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-        login::complete(self).await
+        self.complete_with_paste(std::future::pending()).await
+    }
+
+    pub async fn complete_with_paste(
+        self,
+        pasted: impl std::future::Future<Output = Option<String>> + Send,
+    ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
+        login::complete(self, Box::pin(pasted)).await
     }
 
     async fn complete_callback(
         &self,
-        callback_target: &str,
+        callback: &Url,
     ) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
-        let callback = Url::parse(&format!("http://localhost{callback_target}"))
-            .map_err(|error| ChatGptAuthError::LoginRejected(error.to_string()))?;
         if callback.path() != CALLBACK_PATH {
             return Err(ChatGptAuthError::LoginRejected(
                 "invalid callback path".into(),
