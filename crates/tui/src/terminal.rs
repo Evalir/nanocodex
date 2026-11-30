@@ -31,6 +31,7 @@ pub use device::{Tty, disable_raw_mode, enable_raw_mode, raw_mode_enabled, size,
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODES: AtomicU8 = AtomicU8::new(0);
+static REPAINT: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
 pub(crate) static PROGRAM_STATUS: AtomicBool = AtomicBool::new(false);
 
@@ -152,7 +153,7 @@ pub struct TerminalSession {
     monochrome: bool,
     stats: FrameStats,
     options: TerminalOptions,
-    active: bool,
+    phase: Phase,
     regions: Vec<Rect>,
     spinners: Vec<Position>,
     selection: Option<Selection>,
@@ -169,7 +170,7 @@ impl TerminalSession {
         install_panic_hook();
         enable_raw_mode()?;
         let mut output = stdout();
-        let started = activate(&mut output, options).and_then(|()| {
+        let started = activate(&mut output, modes(options)).and_then(|()| {
             if options.alternate_screen {
                 Ok(())
             } else {
@@ -191,7 +192,7 @@ impl TerminalSession {
             monochrome: no_color(),
             stats: FrameStats::default(),
             options,
-            active: true,
+            phase: Phase::Active,
             regions: Vec::new(),
             spinners: Vec::new(),
             selection: None,
@@ -221,6 +222,7 @@ impl TerminalSession {
             frame.changed_cells = nanocode_trace::field::Empty
         );
         let _entered = span.enter();
+        self.take_repaint();
         let area = Rect::new(0, 0, columns, rows);
         if area != self.previous.area {
             self.stale = true;
@@ -320,7 +322,8 @@ impl TerminalSession {
     }
 
     pub fn animate(&mut self, spinner: &str) -> io::Result<bool> {
-        if self.stale || !self.active || self.spinners.is_empty() {
+        self.take_repaint();
+        if self.stale || self.phase != Phase::Active || self.spinners.is_empty() {
             return Ok(false);
         }
         let (columns, rows) = size()?;
@@ -375,7 +378,7 @@ impl TerminalSession {
     }
 
     pub fn close(mut self, lines: &[Line<'_>]) -> io::Result<()> {
-        if !self.active || self.options.alternate_screen {
+        if self.phase != Phase::Active || self.options.alternate_screen {
             return Ok(());
         }
         let (columns, rows) = size()?;
@@ -407,21 +410,25 @@ impl TerminalSession {
     }
 
     pub fn suspend(&mut self) -> io::Result<()> {
-        if self.active {
+        if self.phase == Phase::Active {
+            let stops = pause_stops()?;
             restore(&mut self.output);
-            self.active = false;
+            self.phase = Phase::Suspended { stops };
             self.selection = None;
         }
         Ok(())
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
-        if !self.active {
+        if let Phase::Suspended { stops } = self.phase {
+            if stops {
+                resume_stops()?;
+            }
             enable_raw_mode()?;
-            activate(&mut self.output, self.options)?;
+            activate(&mut self.output, modes(self.options))?;
             self.stale = true;
             self.cursor = None;
-            self.active = true;
+            self.phase = Phase::Active;
         }
         Ok(())
     }
@@ -599,11 +606,20 @@ impl TerminalSession {
     pub const fn truecolor(&self) -> bool {
         self.truecolor
     }
+
+    fn take_repaint(&mut self) {
+        if REPAINT.swap(false, Ordering::AcqRel) {
+            self.stale = true;
+            self.cursor = None;
+            self.status = None;
+            self.window_title = None;
+        }
+    }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if self.active {
+        if self.phase == Phase::Active {
             restore(&mut self.output);
         }
     }
@@ -908,12 +924,104 @@ const fn ansi256(red: u8, green: u8, blue: u8) -> u8 {
     }
 }
 
-fn activate(output: &mut impl Write, options: TerminalOptions) -> io::Result<()> {
-    ACTIVE.store(true, Ordering::Release);
+const fn modes(options: TerminalOptions) -> u8 {
     let mut modes = 0;
     if options.alternate_screen {
-        output.write_all(ansi::ENTER_ALTERNATE_SCREEN.as_bytes())?;
         modes |= ALTERNATE;
+    }
+    if options.mouse_capture {
+        modes |= MOUSE;
+    }
+    if options.keyboard_enhancement {
+        modes |= KEYBOARD;
+    }
+    modes
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Held {
+    Session(u8),
+    Raw,
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Active,
+    Suspended { stops: bool },
+}
+
+#[cfg(unix)]
+fn pause_stops() -> io::Result<bool> {
+    nanocode_sys::unix::signal::unlisten(nanocode_sys::libc::SIGTSTP)
+}
+
+#[cfg(windows)]
+const fn pause_stops() -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn resume_stops() -> io::Result<()> {
+    nanocode_sys::unix::signal::listen(nanocode_sys::libc::SIGTSTP)
+}
+
+#[cfg(windows)]
+const fn resume_stops() -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn stop() -> io::Result<()> {
+    let held = release()?;
+    let stopped = pause_stops().and_then(|paused| {
+        let raised = nanocode_sys::unix::signal::raise(nanocode_sys::libc::SIGTSTP);
+        if paused {
+            resume_stops()?;
+        }
+        raised
+    });
+    reacquire(held)?;
+    stopped
+}
+
+#[cfg(unix)]
+pub(crate) fn refresh() -> io::Result<()> {
+    reacquire(release()?)
+}
+
+#[cfg(unix)]
+fn release() -> io::Result<Held> {
+    if ACTIVE.load(Ordering::Acquire) {
+        let modes = MODES.load(Ordering::Acquire);
+        restore(&mut stdout());
+        return Ok(Held::Session(modes));
+    }
+    if raw_mode_enabled() {
+        disable_raw_mode()?;
+        return Ok(Held::Raw);
+    }
+    Ok(Held::Nothing)
+}
+
+#[cfg(unix)]
+fn reacquire(held: Held) -> io::Result<()> {
+    if let Held::Nothing = held {
+        return Ok(());
+    }
+    enable_raw_mode()?;
+    if let Held::Session(modes) = held {
+        activate(&mut stdout(), modes)?;
+        REPAINT.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn activate(output: &mut impl Write, modes: u8) -> io::Result<()> {
+    ACTIVE.store(true, Ordering::Release);
+    if modes & ALTERNATE != 0 {
+        output.write_all(ansi::ENTER_ALTERNATE_SCREEN.as_bytes())?;
     }
     output.write_all(ansi::ENABLE_BRACKETED_PASTE.as_bytes())?;
     output.write_all(ansi::ENABLE_FOCUS_REPORTING.as_bytes())?;
@@ -928,13 +1036,11 @@ fn activate(output: &mut impl Write, options: TerminalOptions) -> io::Result<()>
     ] {
         output.write_all(sequence.as_bytes())?;
     }
-    if options.mouse_capture {
+    if modes & MOUSE != 0 {
         output.write_all(ansi::ENABLE_MOUSE_CAPTURE.as_bytes())?;
-        modes |= MOUSE;
     }
-    if options.keyboard_enhancement {
+    if modes & KEYBOARD != 0 {
         output.write_all(ansi::PUSH_DISAMBIGUATE_ESCAPE_CODES.as_bytes())?;
-        modes |= KEYBOARD;
     }
     output.flush()?;
     MODES.store(modes, Ordering::Release);

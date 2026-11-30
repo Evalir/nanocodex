@@ -33,6 +33,8 @@ const TTY_BUFFER_BYTES: usize = 1_024;
 pub struct EventStream {
     input: Source<terminal::Tty>,
     resize: Signal,
+    suspend: Signal,
+    resume: Signal,
     parser: parse::Parser,
     bytes: Box<[u8; TTY_BUFFER_BYTES]>,
 }
@@ -43,6 +45,8 @@ impl EventStream {
         Ok(Self {
             input: Source::new(terminal::tty()?)?,
             resize: signal(SignalKind::window_change())?,
+            suspend: signal(SignalKind::from_raw(nanocode_sys::libc::SIGTSTP))?,
+            resume: signal(SignalKind::from_raw(nanocode_sys::libc::SIGCONT))?,
             parser: parse::Parser::default(),
             bytes: Box::new([0; TTY_BUFFER_BYTES]),
         })
@@ -54,6 +58,9 @@ impl EventStream {
 
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<io::Result<Event>>> {
         loop {
+            if let Poll::Ready(event) = self.poll_job_control(context) {
+                return Poll::Ready(Some(event));
+            }
             if let Some(event) = self.parser.next_event() {
                 return Poll::Ready(Some(Ok(event)));
             }
@@ -88,11 +95,26 @@ impl EventStream {
                 Poll::Pending => {}
             }
             if self.resize.poll_recv(context).is_ready() {
-                return Poll::Ready(Some(
-                    terminal::size().map(|(columns, rows)| Event::Resize(columns, rows)),
-                ));
+                return Poll::Ready(Some(resized()));
             }
             return Poll::Pending;
         }
     }
+
+    fn poll_job_control(&mut self, context: &mut Context<'_>) -> Poll<io::Result<Event>> {
+        if self.suspend.poll_recv(context).is_ready() {
+            let stopped = terminal::stop();
+            let _ = self.resume.poll_recv(context);
+            return Poll::Ready(stopped.and_then(|()| resized()));
+        }
+        if self.resume.poll_recv(context).is_ready() {
+            return Poll::Ready(terminal::refresh().and_then(|()| resized()));
+        }
+        Poll::Pending
+    }
+}
+
+#[cfg(unix)]
+fn resized() -> io::Result<Event> {
+    terminal::size().map(|(columns, rows)| Event::Resize(columns, rows))
 }

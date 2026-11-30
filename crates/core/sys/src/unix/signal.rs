@@ -32,6 +32,7 @@ static PIPE: OnceLock<io::Result<(OwnedFd, OwnedFd)>> = OnceLock::new();
 static PENDING: [AtomicBool; SIGNALS] = [const { AtomicBool::new(false) }; SIGNALS];
 static INSTALLED: [AtomicBool; SIGNALS] = [const { AtomicBool::new(false) }; SIGNALS];
 static PREVIOUS: [AtomicUsize; SIGNALS] = [const { AtomicUsize::new(0) }; SIGNALS];
+static ORIGINAL: [OnceLock<libc::sigaction>; SIGNALS] = [const { OnceLock::new() }; SIGNALS];
 
 #[cfg(target_os = "linux")]
 unsafe fn errno_location() -> *mut libc::c_int {
@@ -91,11 +92,15 @@ pub fn wakeups() -> io::Result<BorrowedFd<'static>> {
     }
 }
 
-pub fn listen(signal: libc::c_int) -> io::Result<()> {
-    let index = usize::try_from(signal)
+fn index(signal: libc::c_int) -> io::Result<usize> {
+    usize::try_from(signal)
         .ok()
         .filter(|index| *index > 0 && *index < SIGNALS)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid signal number"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid signal number"))
+}
+
+pub fn listen(signal: libc::c_int) -> io::Result<()> {
+    let index = index(signal)?;
     if FORBIDDEN.contains(&signal) {
         return Err(io::Error::other(format!(
             "Refusing to register signal {signal}"
@@ -118,6 +123,30 @@ pub fn listen(signal: libc::c_int) -> io::Result<()> {
     }
     if previous.sa_flags & libc::SA_SIGINFO == 0 {
         PREVIOUS[index].store(previous.sa_sigaction, Ordering::SeqCst);
+    }
+    ORIGINAL[index].get_or_init(|| previous);
+    Ok(())
+}
+
+pub fn unlisten(signal: libc::c_int) -> io::Result<bool> {
+    let index = index(signal)?;
+    let Some(original) = ORIGINAL[index].get() else {
+        return Ok(false);
+    };
+    if !INSTALLED[index].swap(false, Ordering::SeqCst) {
+        return Ok(false);
+    }
+    if let Err(error) = checked(unsafe { libc::sigaction(signal, original, std::ptr::null_mut()) })
+    {
+        INSTALLED[index].store(true, Ordering::SeqCst);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+pub fn raise(signal: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::raise(signal) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

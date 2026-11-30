@@ -7,7 +7,7 @@ use std::{
 };
 
 use nanocode_sync::Slot;
-use nanocode_sys::unix::{Termios, set_terminal_attributes, terminal_attributes, window_size};
+use nanocode_sys::unix::{Termios, window_size};
 
 const DECIMAL_RADIX: u32 = 10;
 
@@ -58,10 +58,10 @@ pub fn enable_raw_mode() -> io::Result<()> {
         return Ok(());
     }
     let tty = tty()?;
-    let original = terminal_attributes(&tty)?;
+    let original = uninterrupted(|| nanocode_sys::unix::terminal_attributes(&tty))?;
     let mut raw = original.clone();
     raw.make_raw();
-    set_terminal_attributes(&tty, &raw)?;
+    uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &raw))?;
     assert!(
         ORIGINAL_MODE.put(original).is_none(),
         "raw mode is entered once before it is left"
@@ -73,7 +73,9 @@ pub fn disable_raw_mode() -> io::Result<()> {
     let Some(original) = ORIGINAL_MODE.take() else {
         return Ok(());
     };
-    let restored = tty().and_then(|tty| set_terminal_attributes(&tty, &original));
+    let restored = tty().and_then(|tty| {
+        uninterrupted(|| nanocode_sys::unix::set_terminal_attributes(&tty, &original))
+    });
     if restored.is_err() {
         ORIGINAL_MODE.put(original);
     }
@@ -108,10 +110,14 @@ fn tput(capability: &str) -> Option<u16> {
 }
 
 pub(crate) fn readable_now(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    uninterrupted(|| nanocode_sys::unix::readable_now(fd))
+}
+
+fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
-        match nanocode_sys::unix::readable_now(fd) {
+        match call() {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            ready => return ready,
+            done => return done,
         }
     }
 }
