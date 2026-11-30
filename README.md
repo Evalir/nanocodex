@@ -23,6 +23,14 @@ curl -fsSL https://nanocode.xyz/install | sh
 nc
 ```
 
+The installer links `nc` to `nanocode` ahead of netcat's `nc` on `PATH`. To keep netcat as `nc`, install with `NANOCODE_NC=0` and run `nanocode`:
+
+```sh
+curl -fsSL https://nanocode.xyz/install | NANOCODE_NC=0 sh
+```
+
+Later installs keep that choice, and `NANOCODE_NC=1` restores `nc`. The Nix package `nanocode-no-nc` leaves out `nc`.
+
 `nc default` saves the harness, model, thinking and tier every new session starts with: `nc default claude opus high fast`. `nc default` alone shows them and where they come from, and `nc default reset` clears them. `--model`, `--harness`, `--thinking`, `--tier` and `NANOCODE_MODEL` still win for one run.
 
 ## The SDK

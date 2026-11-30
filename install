@@ -2,6 +2,7 @@
 set -eu
 release="${NANOCODE_RELEASE:-https://github.com/nanocodexyz/nanocode/releases/download/nanocode-cli}"
 bin="${NANOCODE_BIN:-$HOME/.nanocode/bin}"
+case "${NANOCODE_NC:-}" in '' | 0 | 1) ;; *) echo "nanocode: NANOCODE_NC is 0 or 1, not $NANOCODE_NC" >&2; exit 1 ;; esac
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) target=aarch64-apple-darwin ;;
   Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -14,6 +15,21 @@ digest() {
 }
 asset() {
   grep -E "^[0-9a-f]{64}  $1(\.[0-9a-f]{12})?\.$2\$" "$tmp/SHA256SUMS" | head -n 1 || true
+}
+othernc() {
+  (
+    IFS=:
+    set -f
+    for dir in $PATH; do
+      if [ -z "$dir" ] || [ "$dir" = "$bin" ] || ! [ -f "$dir/nc" ] || ! [ -x "$dir/nc" ]; then continue; fi
+      resolved="$dir/nc"
+      while [ -L "$resolved" ]; do
+        link="$(readlink "$resolved")"
+        case $link in /*) resolved="$link" ;; *) resolved="$(dirname "$resolved")/$link" ;; esac
+      done
+      if [ "$(basename "$resolved")" != nanocode ]; then echo "$dir/nc"; exit 0; fi
+    done
+  )
 }
 current() {
   [ -x "$bin/$1" ] && [ "$(cat "$bin/.$2.sha256" 2>/dev/null)" = "$3" ]
@@ -56,11 +72,21 @@ get "$driverline" nanocode-cua-driver nanocode-cua-driver
 status=0
 for pid in $pids; do wait "$pid" || status=1; done
 [ $status = 0 ] || exit 1
-if [ -n "$fresh" ]; then echo "nanocode: installed $bin/nc" >&2; fi
 if [ -n "$frontline" ]; then rm -f "$bin/.nanocode.sha256"; fi
 if [ -z "$frontline" ] && [ -f "$bin/.nanocode-front.sha256" ]; then rm -f "$bin/nanocode-agent" "$bin/.nanocode-agent.sha256" "$bin/.nanocode-front.sha256"; fi
 if [ -z "$onlyline" ]; then rm -f "$bin/nanocode-exec" "$bin/.nanocode-exec.sha256"; fi
-ln -sf nanocode "$bin/nc"
+case "${NANOCODE_NC:-}" in 0) : > "$bin/.no-nc" ;; 1) rm -f "$bin/.no-nc" ;; esac
+run=nanocode
+netcat=
+if [ -f "$bin/.no-nc" ]; then
+  if [ -L "$bin/nc" ] && [ "$(readlink "$bin/nc")" = nanocode ]; then rm -f "$bin/nc"; fi
+else
+  ln -sf nanocode "$bin/nc"
+  run=nc
+  netcat="$(othernc)"
+fi
+if [ -n "$fresh" ]; then echo "nanocode: installed $bin/$run" >&2; fi
+if [ -n "$netcat" ]; then echo "nanocode: nc now runs nanocode ahead of $netcat (netcat); rerun the installer with NANOCODE_NC=0 to keep netcat as nc" >&2; fi
 case ":$PATH:" in
   *":$bin:"*) ;;
   *)
@@ -73,17 +99,17 @@ case ":$PATH:" in
     if [ -n "$profile" ] && [ -z "${NANOCODE_NO_MODIFY_PATH:-}" ]; then
       mkdir -p "$(dirname "$profile")"
       if grep -qsF "$line" "$profile"; then
-        echo "nanocode: $profile puts $bin on your PATH; open a new shell to run nc" >&2
+        echo "nanocode: $profile puts $bin on your PATH; open a new shell to run $run" >&2
       else
         printf '\n%s\n' "$line" >> "$profile"
-        echo "nanocode: added $bin to your PATH in $profile; open a new shell to run nc" >&2
+        echo "nanocode: added $bin to your PATH in $profile; open a new shell to run $run" >&2
       fi
     else
-      echo "nanocode: add $bin to your PATH to run nc from anywhere" >&2
+      echo "nanocode: add $bin to your PATH to run $run from anywhere" >&2
     fi
     ;;
 esac
 rm -rf "$tmp"
 trap - EXIT
 if [ "$#" -gt 0 ]; then exec "$bin/nanocode" "$@"; fi
-echo "nanocode: run $bin/nc to start" >&2
+echo "nanocode: run $bin/$run to start" >&2
