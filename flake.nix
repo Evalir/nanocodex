@@ -42,6 +42,7 @@
                 mv $out/bin/* $out/libexec/nanocode/
                 for program in $out/libexec/nanocode/*; do
                   makeWrapper $program $out/bin/$(basename $program) \
+                    --inherit-argv0 \
                     --set-default CUA_REPL_NODE ${pkgs.nodejs}/bin/node
                 done
               ''
