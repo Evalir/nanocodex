@@ -21,7 +21,6 @@ use crate::{
 };
 
 const GCLOUD: &str = "gcloud";
-const ADC_LOGIN: [&str; 3] = ["auth", "application-default", "login"];
 const SETTLED_SUCCESSES: usize = 3;
 const SETTLE_ATTEMPTS: usize = 60;
 const SETTLE_GAP: Duration = Duration::from_secs(5);
@@ -100,7 +99,11 @@ pub(crate) fn login_config(mut config: GoogleConfig) -> GoogleConfig {
 pub(crate) async fn login(args: LoginArgs) -> Result<()> {
     let config = login_config(args.google.config());
     if config.method == Some(AuthMethod::GoogleAiPlan) {
-        plan::login(&mut Report::Terminal, !args.no_browser).await?;
+        plan::login(
+            &mut Report::Terminal,
+            crate::login::opens_browser(args.no_browser),
+        )
+        .await?;
         eprintln!(
             "Signed in to the Google AI plan. Run: nanocode -m {DEFAULT_MODEL} --google-auth google-ai-plan"
         );
@@ -149,7 +152,11 @@ pub async fn setup(args: SetupArgs) -> Result<()> {
                 );
             }
             if !check && config.method == Some(AuthMethod::GoogleAiPlan) {
-                plan::login(&mut Report::Terminal, !no_browser).await?;
+                plan::login(
+                    &mut Report::Terminal,
+                    crate::login::opens_browser(no_browser),
+                )
+                .await?;
                 eprintln!(
                     "Done. Run: nanocode -m {model} --google-auth google-ai-plan\nCheck with nanocode setup google --google-auth google-ai-plan --check."
                 );
@@ -208,43 +215,55 @@ async fn confirm(question: String) -> bool {
         .is_some_and(|answer| matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+fn adc_login_args() -> [&'static str; 4] {
+    let browser = if crate::login::opens_browser(false) {
+        "--launch-browser"
+    } else {
+        "--no-launch-browser"
+    };
+    ["auth", "application-default", "login", browser]
+}
+
 async fn adc_login(gcloud: Option<&std::path::Path>, report: &mut Report) -> Result<()> {
+    let args = adc_login_args();
+    let command = format!("{GCLOUD} {}", args.join(" "));
     let Some(gcloud) = gcloud.map(std::path::Path::to_path_buf) else {
         return Err(format!(
-            "gcloud is not installed: install the Google Cloud CLI (https://cloud.google.com/sdk/docs/install), then run {GCLOUD} {}, or use a Gemini API key. {API_KEY_HELP}",
-            ADC_LOGIN.join(" ")
+            "gcloud is not installed: install the Google Cloud CLI (https://cloud.google.com/sdk/docs/install), then run {command}, or use a Gemini API key. {API_KEY_HELP}"
         )
         .into());
     };
-    report.say(format!("Running {GCLOUD} {} ...", ADC_LOGIN.join(" ")));
+    report.say(format!("Running {command} ..."));
     if let Report::Notices { events, codes } = report {
         let Some(codes) = codes.take() else {
             return Err("the Google sign-in has no way to take a verification code".into());
         };
         let events = events.clone();
-        return nanocode_platform::spawn_blocking(move || piped_adc_login(&gcloud, &events, codes))
-            .await?;
+        return nanocode_platform::spawn_blocking(move || {
+            piped_adc_login(&gcloud, args, &events, codes)
+        })
+        .await?;
     }
     let status = nanocode_platform::spawn_blocking(move || {
-        std::process::Command::new(gcloud).args(ADC_LOGIN).status()
+        std::process::Command::new(gcloud).args(args).status()
     })
     .await??;
     match status.success() {
         true => Ok(()),
-        false => Err(format!("{GCLOUD} {} failed ({status})", ADC_LOGIN.join(" ")).into()),
+        false => Err(format!("{command} failed ({status})").into()),
     }
 }
 
 fn piped_adc_login(
     gcloud: &std::path::Path,
+    args: [&str; 4],
     events: &UnboundedSender<AppEvent>,
     (code_holder, mut codes): (UnboundedSender<String>, UnboundedReceiver<String>),
 ) -> Result<()> {
     use std::io::BufRead;
     use std::process::Stdio;
     let mut child = std::process::Command::new(gcloud)
-        .args(ADC_LOGIN)
-        .arg("--launch-browser")
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -303,7 +322,7 @@ fn piped_adc_login(
         true => Ok(()),
         false => Err(format!(
             "{GCLOUD} {} failed ({status}){}{}; to sign in outside nanocode, run it in a terminal, then /login vertex again",
-            ADC_LOGIN.join(" "),
+            args.join(" "),
             match errors.is_empty() {
                 true => "",
                 false => ": ",
