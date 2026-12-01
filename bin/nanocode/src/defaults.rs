@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::{fmt::Write as _, io::Write as _};
 
 use super::*;
 
@@ -82,17 +82,13 @@ fn write(home: &Path, defaults: &Defaults) -> Result<()> {
     }
     let mut bytes = serde_json::to_vec_pretty(defaults)?;
     bytes.push(b'\n');
-    let temporary = home.join(format!(".{FILE}.{}", std::process::id()));
-    let written = std::fs::create_dir_all(home)
-        .and_then(|()| {
-            let mut file = std::fs::File::create(&temporary)?;
-            std::io::Write::write_all(&mut file, &bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, &path));
-    if written.is_err() {
-        drop(std::fs::remove_file(&temporary));
-    }
+    let written = (|| {
+        std::fs::create_dir_all(home)?;
+        let mut file = nanocode_platform::TemporaryFile::new_in(home)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(&path).map(drop).map_err(|error| error.error)
+    })();
     written.map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
@@ -120,6 +116,29 @@ pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Resul
         next
     };
     show(&shown, clients, home, &mut report)?;
+    Ok(report)
+}
+
+pub(crate) async fn save_selection(
+    model: &ModelSelection,
+    route: host::Route,
+    thinking: Thinking,
+    tier: ServiceTier,
+    clients: &ModelClients,
+    home: &Path,
+) -> Result<String> {
+    let capabilities = model.capabilities(nanocode::ModelTransport::Native);
+    capabilities.check_thinking(thinking)?;
+    capabilities.check_service_tier(tier)?;
+    let defaults = Defaults {
+        harness: Some(harness_of(&model.family()).as_str().to_owned()),
+        model: Some(route.label(model)),
+        thinking: Some(thinking.as_str().to_owned()),
+        tier: Some(tier.as_str().to_owned()),
+    };
+    let mut report = String::new();
+    show(&defaults, clients, home, &mut report)?;
+    save(home, defaults).await?;
     Ok(report)
 }
 

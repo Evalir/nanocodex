@@ -2,7 +2,7 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     (
         "/model",
         "[model]",
-        "choose the model, thinking and speed for a new thread; tempo/<model> runs on the Tempo gateway; /default saves them for every new session",
+        "choose the model, thinking and speed for a new thread; tempo/<model> runs on the Tempo gateway; /default saves the selection for future launches",
     ),
     (
         "/harness",
@@ -120,8 +120,8 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     ("/detach", "", "remove pending image attachments"),
     (
         "/default",
-        "[harness] [model] [thinking] [tier] | reset",
-        "show or save the harness, model, thinking and tier new sessions start with, as nc default does",
+        "[show | reset | [harness] [model] [thinking] [tier]]",
+        "save the selected harness, model, thinking and tier for new launches; show displays the saved settings",
     ),
     ("/session", "", "show session, model and tool details"),
     (

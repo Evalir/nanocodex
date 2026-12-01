@@ -184,15 +184,32 @@ impl App {
     }
 
     pub(crate) fn save_defaults(&mut self, argument: &str) {
-        let words = argument
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        if argument.is_empty() && self.starting && self.pending_switch.is_none() {
+            self.flash("wait for the session settings to finish applying, then run /default");
+            return;
+        }
+        let selection = argument.is_empty().then(|| {
+            self.pending_switch
+                .clone()
+                .unwrap_or_else(|| (self.model.clone(), self.thinking, self.tier, self.route))
+        });
+        let words = if argument.eq_ignore_ascii_case("show") {
+            Vec::new()
+        } else {
+            argument.split_whitespace().map(str::to_owned).collect()
+        };
         let clients = self.host.config.clients.clone();
         let home = self.home.clone();
         let tx = self.tx.clone();
-        nanocode_platform::spawn_task(async move {
-            let notice = match crate::defaults::run(&words, &clients, &home).await {
+        let task = async move {
+            let report = match selection {
+                Some((model, thinking, tier, route)) => {
+                    crate::defaults::save_selection(&model, route, thinking, tier, &clients, &home)
+                        .await
+                }
+                None => crate::defaults::run(&words, &clients, &home).await,
+            };
+            let notice = match report {
                 Ok(report) => AppEvent::Notice(
                     NoticeLevel::Info,
                     format!("defaults for new sessions:\n{}", report.trim_end()),
@@ -200,7 +217,12 @@ impl App {
                 Err(error) => AppEvent::Notice(NoticeLevel::Error, format!("default: {error}")),
             };
             drop(tx.send(notice));
-        });
+        };
+        if argument.is_empty() {
+            nanocode_platform::spawn_joined(&mut self.submissions, task);
+        } else {
+            nanocode_platform::spawn_task(task);
+        }
     }
 
     pub(crate) fn account(&mut self) {

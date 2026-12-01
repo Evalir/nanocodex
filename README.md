@@ -27,6 +27,8 @@ nc
 
 `nc default` saves the harness, model, thinking and tier every new session starts with: `nc default claude opus high fast`. `nc default` alone shows them and where they come from, and `nc default reset` clears them. `--model`, `--harness`, `--thinking`, `--tier` and `NANOCODE_MODEL` still win for one run.
 
+In the terminal UI, `/default` saves the selected settings for future launches. `/default show` displays the saved settings.
+
 ## The SDK
 
 ```toml
