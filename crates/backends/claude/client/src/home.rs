@@ -180,15 +180,27 @@ impl ClaudeSubscription {
 
 pub struct ClaudeHomeLogin {
     subscription: ClaudeSubscription,
-    listener: TcpListener,
-    origin: String,
+    callback: Option<LoopbackCallback>,
     authorization_url: String,
     expires_at: u64,
 }
 
+struct LoopbackCallback {
+    listener: TcpListener,
+    origin: String,
+}
+
 impl ClaudeHomeLogin {
     pub async fn start() -> Result<Self, ClaudeSubscriptionError> {
-        login::start().await
+        login::start(false).await
+    }
+
+    pub async fn start_with_paste_fallback() -> Result<Self, ClaudeSubscriptionError> {
+        login::start(true).await
+    }
+
+    pub fn requires_paste(&self) -> bool {
+        self.callback.is_none()
     }
 
     #[must_use]
@@ -197,6 +209,9 @@ impl ClaudeHomeLogin {
     }
 
     pub async fn complete(self) -> Result<ClaudeSubscriptionStatus, ClaudeSubscriptionError> {
+        if self.requires_paste() {
+            return Err(ClaudeSubscriptionError::Host);
+        }
         self.complete_with_paste(std::future::pending()).await
     }
 

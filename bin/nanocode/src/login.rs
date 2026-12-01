@@ -84,12 +84,12 @@ impl App {
                 NoticeLevel::Info,
                 format!(
                     "{name} sign-in is already running. Finish it in the browser or paste the \
-                     callback URL with {command} URL."
+                     authorization response with {command}."
                 ),
             ),
             (None, false) => self.notice(
                 NoticeLevel::Info,
-                format!("Start a {name} sign-in with {command} before pasting a callback URL."),
+                format!("Start a {name} sign-in with {command} before pasting a response."),
             ),
             (None, true) => {
                 let (sender, receiver) = channel(1);
@@ -277,14 +277,20 @@ async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
 
 async fn claude(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let login = match ClaudeHomeLogin::start().await {
+    let login = match ClaudeHomeLogin::start_with_paste_fallback().await {
         Ok(login) => login,
         Err(error) => return notice(NoticeLevel::Error, format!("login claude: {error}")),
     };
-    notice(
-        NoticeLevel::Info,
-        Pasting::Claude.instructions(login.authorization_url()),
-    );
+    let instructions = if login.requires_paste() {
+        format!(
+            "{}\nThe local callback listener is unavailable. After sign-in, paste the full \
+             code shown in the browser with /login claude CODE.",
+            browse("Claude sign-in", login.authorization_url()),
+        )
+    } else {
+        Pasting::Claude.instructions(login.authorization_url())
+    };
+    notice(NoticeLevel::Info, instructions);
     match login
         .complete_with_paste(async move { callbacks.recv().await })
         .await

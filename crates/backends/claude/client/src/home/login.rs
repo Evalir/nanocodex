@@ -1,27 +1,33 @@
 use super::*;
 
 #[inline(never)]
-pub(super) fn start() -> ClaudeAuthFuture<'static, Result<ClaudeHomeLogin, ClaudeSubscriptionError>>
-{
+pub(super) fn start(
+    paste_fallback: bool,
+) -> ClaudeAuthFuture<'static, Result<ClaudeHomeLogin, ClaudeSubscriptionError>> {
     Box::pin(async move {
         let subscription = ClaudeSubscription::home()?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(|_| ClaudeSubscriptionError::Host)?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| ClaudeSubscriptionError::Host)?
-            .port();
-        let origin = format!("http://localhost:{port}");
-        let login = subscription
-            .begin_login(ClaudeLoginMode::Callback {
-                redirect_uri: format!("{origin}{CALLBACK_PATH}"),
-            })
-            .await?;
+        let callback = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
+            Ok(listener) => {
+                let port = listener
+                    .local_addr()
+                    .map_err(|_| ClaudeSubscriptionError::Host)?
+                    .port();
+                let origin = format!("http://localhost:{port}");
+                Some(LoopbackCallback { listener, origin })
+            }
+            Err(_) if paste_fallback => None,
+            Err(_) => return Err(ClaudeSubscriptionError::Host),
+        };
+        let mode = match &callback {
+            Some(callback) => ClaudeLoginMode::Callback {
+                redirect_uri: format!("{}{CALLBACK_PATH}", callback.origin),
+            },
+            None => ClaudeLoginMode::Manual,
+        };
+        let login = subscription.begin_login(mode).await?;
         Ok(ClaudeHomeLogin {
             subscription,
-            listener,
-            origin,
+            callback,
             authorization_url: login.authorization_url,
             expires_at: login.expires_at,
         })
@@ -37,7 +43,7 @@ pub(super) fn complete<'a>(
         let remaining = Duration::from_millis(this.expires_at.saturating_sub(now()));
         let received = nanocode_platform::timeout(remaining, async {
             nanocode_sync::select! {
-                callback = callback(&this.listener) => callback.map(|(stream, target)| Received::Browser(stream, target)),
+                callback = receive_browser(this.callback.as_ref()) => callback,
                 Some(url) = pasted => Ok(Received::Pasted(url)),
             }
         })
@@ -45,11 +51,8 @@ pub(super) fn complete<'a>(
         .map_err(|_| ClaudeSubscriptionError::LoginRequired)?
         .map_err(|_| ClaudeSubscriptionError::Host)?;
         match received {
-            Received::Browser(mut stream, target) => {
-                let result = this
-                    .subscription
-                    .complete_login(&format!("{}{target}", this.origin))
-                    .await;
+            Received::Browser(mut stream, url) => {
+                let result = this.subscription.complete_login(&url).await;
                 reply(
                     &mut stream,
                     200,
@@ -61,6 +64,17 @@ pub(super) fn complete<'a>(
             Received::Pasted(url) => this.subscription.complete_login(&url).await,
         }
     })
+}
+
+async fn receive_browser(loopback: Option<&LoopbackCallback>) -> io::Result<Received> {
+    let Some(loopback) = loopback else {
+        return std::future::pending().await;
+    };
+    let (stream, target) = callback(&loopback.listener).await?;
+    Ok(Received::Browser(
+        stream,
+        format!("{}{target}", loopback.origin),
+    ))
 }
 
 enum Received {
