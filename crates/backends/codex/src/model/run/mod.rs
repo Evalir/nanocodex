@@ -515,6 +515,7 @@ impl ModelRun {
     pub(crate) fn append_developer_message(
         &mut self,
         text: String,
+        supersede: Option<&str>,
         requested_workspace: Option<&str>,
     ) -> Result<ModelCheckpoint> {
         let item = ResponseItem::message(
@@ -535,6 +536,24 @@ impl ModelRun {
             session
                 .conversation
                 .append_client(self.pending_developer_messages.drain(..));
+        }
+        if let Some(prefix) = supersede {
+            session
+                .conversation
+                .managed
+                .supersede_client_authored(|item| {
+                    matches!(
+                        item,
+                        ResponseItem::Message {
+                            role: MessageRole::Developer,
+                            content,
+                            ..
+                        } if matches!(
+                            content.as_slice(),
+                            [ContentItem::InputText { text }] if text.starts_with(prefix)
+                        )
+                    )
+                });
         }
         session.conversation.append_client([item]);
         session.conversation.commit_tail();

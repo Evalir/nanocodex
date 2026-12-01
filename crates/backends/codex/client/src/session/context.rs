@@ -134,6 +134,34 @@ impl ContextManager {
         truncated
     }
 
+    pub fn trailing(&self, run: impl Fn(&ResponseItem) -> bool) -> usize {
+        self.items.iter_rev().take_while(|item| run(item)).count()
+    }
+
+    pub fn retain_from(&mut self, start: usize, keep: impl Fn(&ResponseItem) -> bool) {
+        let kept = self
+            .items
+            .iter_from(start)
+            .filter(|item| keep(item))
+            .cloned()
+            .collect::<Vec<_>>();
+        if kept.len() == self.items.len() - start {
+            return;
+        }
+        if self.token_usage_is_estimate
+            && let Some(usage) = &mut self.last_token_usage
+        {
+            let removed = self
+                .items
+                .iter_from(start)
+                .filter(|item| !keep(item))
+                .map(compaction::estimate_item_tokens)
+                .fold(0, u64::saturating_add);
+            usage.total_tokens = usage.total_tokens.saturating_sub(removed);
+        }
+        self.items.replace_suffix(start, kept);
+    }
+
     pub fn commit_tail(&mut self) {
         self.items.commit_tail();
         if self.calls.is_balanced() {

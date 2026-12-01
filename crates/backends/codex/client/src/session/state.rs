@@ -213,6 +213,16 @@ impl ManagedSessionState {
         self.append(items);
     }
 
+    pub fn supersede_client_authored(&mut self, superseded: impl Fn(&ResponseItem) -> bool) {
+        let client_authored = &self.client_authored;
+        let trailing = self.context.trailing(|item| {
+            item.id()
+                .is_some_and(|id| client_authored.contains(id.as_str()))
+        });
+        let start = (self.context.len() - trailing).max(self.delta_start);
+        self.context.retain_from(start, |item| !superseded(item));
+    }
+
     #[must_use]
     pub const fn client_authored(&self) -> &BTreeSet<String> {
         &self.client_authored

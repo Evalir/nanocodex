@@ -103,7 +103,7 @@ impl AgentDriver {
         let mut shutdown_failures = Vec::new();
         let mut initial_notices = Ok(());
         for text in std::mem::take(&mut self.spawner.initial_developer_messages) {
-            match model.append_developer_message(text, self.workspace.as_deref()) {
+            match model.append_developer_message(text, None, self.workspace.as_deref()) {
                 Ok(snapshot) => {
                     latest_fork_checkpoint = Some(Arc::new(CommittedSession::new(
                         Arc::clone(&self.spawner.lineage_id),
@@ -352,7 +352,7 @@ impl AgentDriver {
                                     default_service_tier,
                                     self.spawner.config.reasoning_mode,
                                 ),
-                                text,
+                                (text, message_result.prefix()),
                                 self.workspace.as_deref(),
                             )
                             .await;
@@ -559,37 +559,40 @@ impl AgentDriver {
                             result.skip();
                             return;
                         }
-                        let committed =
-                            match model.append_developer_message(text, self.workspace.as_deref()) {
-                                Ok(snapshot) => {
-                                    let checkpoint = Arc::new(CommittedSession::new(
-                                        Arc::clone(&self.spawner.lineage_id),
-                                        thread_model,
-                                        default_thinking,
-                                        default_service_tier,
-                                        self.spawner.config.reasoning_mode,
-                                        snapshot,
-                                    ));
-                                    match self.execution.commit_checkpoint(&checkpoint).await {
-                                        Ok(()) => {
-                                            latest_fork_checkpoint = Some(checkpoint);
-                                            Ok(())
-                                        }
-                                        Err(error) => {
-                                            *model = model_from_checkpoint(
-                                                &self.events,
-                                                &self.transport_stats,
-                                                &self.tools,
-                                                &self.spawner,
-                                                &prompt_cache,
-                                                latest_fork_checkpoint.as_deref(),
-                                            );
-                                            Err(error)
-                                        }
+                        let committed = match model.append_developer_message(
+                            text,
+                            result.prefix(),
+                            self.workspace.as_deref(),
+                        ) {
+                            Ok(snapshot) => {
+                                let checkpoint = Arc::new(CommittedSession::new(
+                                    Arc::clone(&self.spawner.lineage_id),
+                                    thread_model,
+                                    default_thinking,
+                                    default_service_tier,
+                                    self.spawner.config.reasoning_mode,
+                                    snapshot,
+                                ));
+                                match self.execution.commit_checkpoint(&checkpoint).await {
+                                    Ok(()) => {
+                                        latest_fork_checkpoint = Some(checkpoint);
+                                        Ok(())
+                                    }
+                                    Err(error) => {
+                                        *model = model_from_checkpoint(
+                                            &self.events,
+                                            &self.transport_stats,
+                                            &self.tools,
+                                            &self.spawner,
+                                            &prompt_cache,
+                                            latest_fork_checkpoint.as_deref(),
+                                        );
+                                        Err(error)
                                     }
                                 }
-                                Err(error) => Err(error),
-                            };
+                            }
+                            Err(error) => Err(error),
+                        };
                         let reopen = complete_developer_message(result, committed, || {
                             agent_session_context(
                                 latest_fork_checkpoint.as_deref(),
@@ -2315,10 +2318,10 @@ async fn commit_developer_message(
         ServiceTier,
         ReasoningMode,
     ),
-    text: String,
+    (text, prefix): (String, Option<&str>),
     workspace: Option<&str>,
 ) -> Result<Option<Arc<CommittedSession>>> {
-    let snapshot = model.append_developer_message(text, workspace)?;
+    let snapshot = model.append_developer_message(text, prefix, workspace)?;
     let checkpoint = Arc::new(CommittedSession::new(
         lineage_id,
         model_name,
