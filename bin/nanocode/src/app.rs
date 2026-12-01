@@ -3004,7 +3004,7 @@ impl App {
             }
             "stop" | "stop-agent" => self.stop_command(Scope::Main, argument),
             "compact" => self.compact(),
-            "runner" => self.runner_command(argument),
+            "hands" | "runner" => self.runner_command(argument),
             "session" | "status" => self.status_report(),
             "stats" => self.slash.terminal = Some(crate::slash::TerminalRequest::Stats),
             "version" => self.version(),
@@ -3087,11 +3087,11 @@ impl App {
     fn runner_command(&mut self, argument: &str) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "runner_command", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
         let Some(words) = shlex_words(argument) else {
-            self.notice(NoticeLevel::Error, "unterminated quote in /runner command");
+            self.notice(NoticeLevel::Error, "unterminated quote in /hands command");
             return;
         };
         let parsed = crate::commands::RunnerCommand::try_parse_from(
-            std::iter::once("/runner".to_owned()).chain(words),
+            std::iter::once("/hands".to_owned()).chain(words),
         );
         let action = match parsed {
             Ok(command) => command

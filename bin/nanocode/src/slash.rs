@@ -23,7 +23,7 @@ fn section(command: &str) -> &'static str {
         "/new" | "/clear" | "/reset" | "/resume" | "/sessions" | "/fork" | "/rename"
         | "/compact" | "/reload" | "/quit" | "/exit" => SECTIONS[0],
         "/model" | "/harness" | "/thinking" | "/effort" | "/fast" | "/ultrafast" | "/default"
-        | "/runner" => SECTIONS[1],
+        | "/hands" => SECTIONS[1],
         "/agents" | "/agent" | "/stop" | "/btw" | "/collapse" | "/split" | "/close" | "/zoom" => {
             SECTIONS[2]
         }

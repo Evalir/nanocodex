@@ -239,10 +239,7 @@ pub const SECTIONS: [Section; 8] = [
                 "/theme /copy /context /skills",
                 "theme, copy reply, usage, skills",
             ),
-            key(
-                "/runner",
-                "list, connect, listen, disconnect, stop-listening",
-            ),
+            key("/hands", "list and manage hand connections and listeners"),
         ],
     },
 ];

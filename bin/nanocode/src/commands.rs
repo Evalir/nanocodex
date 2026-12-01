@@ -151,7 +151,7 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
         "show the session id and copy it to the clipboard",
     ),
     (
-        "/runner",
+        "/hands",
         "[list|connect <url>|listen <address>|select [name]|disconnect <name>|stop-listening]",
         "list, connect, listen, select or disconnect hands",
     ),
@@ -208,7 +208,7 @@ pub const COMMANDS: [(&str, &str, &str); 55] = [
     ("/exit", "", "exit nanocode (alias of /quit)"),
 ];
 
-pub const ALIASES: [(&str, &str); 10] = [
+pub const ALIASES: [(&str, &str); 11] = [
     ("/m", "/model"),
     ("/reasoning", "/thinking"),
     ("/tier", "/fast"),
@@ -216,6 +216,7 @@ pub const ALIASES: [(&str, &str); 10] = [
     ("/focus", "/agent"),
     ("/stop-agent", "/stop"),
     ("/skill", "/skills"),
+    ("/runner", "/hands"),
     ("/?", "/keys"),
     ("/q", "/quit"),
     ("/restart", "/reload"),
@@ -228,8 +229,8 @@ use nanocode_tui::fuzzy::{self, Field};
 
 use crate::app::App;
 
-static RUNNER: Command = Command::new("/runner")
-    .about("Manage runner connections and listeners")
+static RUNNER: Command = Command::new("/hands")
+    .about("Manage hand connections and listeners")
     .without_help_subcommand()
     .subcommands(&[
         Command::new("list").aliases(&[Alias::hidden("status")]),
@@ -325,7 +326,7 @@ impl RunnerAction {
                 name: matches.text("name").expect("name is required"),
             },
             "stop-listening" => Self::StopListening,
-            other => unreachable!("{other} is not a /runner subcommand"),
+            other => unreachable!("{other} is not a /hands subcommand"),
         }
     }
 }
@@ -507,7 +508,7 @@ impl App {
                     (tier.as_str().to_owned(), current.to_owned())
                 })
                 .collect(),
-            "/harness" | "/theme" | "/login" | "/provider" | "/agents" | "/runner" | "/default"
+            "/harness" | "/theme" | "/login" | "/provider" | "/agents" | "/hands" | "/default"
             | "/ultrafast" | "/images" | "/sound" | "/statusline" | "/mcp" => listed(extra)
                 .find(|(listed, _, _)| *listed == command)
                 .map(|(_, usage, _)| literal_words(usage))
