@@ -686,7 +686,7 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
         {
             let wait = retry.at.saturating_duration_since(now);
             let when = if wait.is_zero() {
-                "retrying now".to_owned()
+                "Retrying now".to_owned()
             } else {
                 let whole = Duration::from_secs(wait.as_secs());
                 let shown = if whole == wait {
@@ -695,7 +695,7 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
                     whole + LABEL_TICK
                 };
                 animation.until(Some(now + wait - (shown - LABEL_TICK)));
-                format!("retrying in {}", elapsed_label(shown))
+                format!("Retrying in {}", elapsed_label(shown))
             };
             let attempt = match retry.attempts {
                 Some(attempts) => format!("attempt {} of {attempts}", retry.attempt),
@@ -713,13 +713,17 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
                 Style::default().fg(theme.thinking_high()),
                 [
                     Span::styled(
+                        format!("{when} · {attempt} · "),
+                        Style::default().fg(theme.muted()),
+                    ),
+                    Span::styled(
                         reason,
                         Style::default()
                             .fg(theme.text())
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!(" ({when} · {attempt} · esc esc to interrupt)"),
+                        " · esc esc to interrupt",
                         Style::default().fg(theme.muted()),
                     ),
                 ],
