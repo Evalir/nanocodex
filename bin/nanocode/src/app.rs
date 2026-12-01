@@ -44,6 +44,7 @@ use crate::{
     models, view,
 };
 
+mod listeners;
 mod opening;
 mod program_status;
 pub(crate) mod reload;
@@ -122,6 +123,13 @@ pub enum AppEvent {
         result: std::result::Result<(), String>,
     },
     RunnerListening(std::result::Result<RunnerServer, String>),
+    ListenersRestored {
+        session: String,
+        saved: Vec<listeners::Listener>,
+        opened: Vec<RunnerServer>,
+        failures: Vec<String>,
+    },
+    SyncListeners,
     AgentReady(Box<Ready>),
     AgentFailed(String),
     Sessions(std::result::Result<Vec<SessionSummary>, String>),
@@ -180,6 +188,8 @@ impl AppEvent {
             Self::OwnerMoved { .. } => "owner_moved",
             Self::SteerSent { .. } => "steer_sent",
             Self::RunnerListening(_) => "runner_listening",
+            Self::ListenersRestored { .. } => "listeners_restored",
+            Self::SyncListeners => "sync_listeners",
             Self::AgentReady(_) => "agent_ready",
             Self::AgentFailed(_) => "agent_failed",
             Self::Sessions(_) => "sessions",
@@ -370,6 +380,8 @@ pub struct App {
     pub(crate) unseen: Unseen,
     resumable: Option<String>,
     computer_use_notice: Option<String>,
+    listeners: Option<(String, Vec<listeners::Listener>)>,
+    listener_writes: UnboundedSender<(PathBuf, Vec<listeners::Listener>)>,
     pub(crate) codex_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
     pub(crate) claude_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
     pub(crate) google_codes: Option<nanocode_sync::mpsc::WeakUnboundedSender<String>>,
@@ -1281,10 +1293,54 @@ impl App {
                 match result {
                     Ok(server) => {
                         self.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
+                        self.sync_listeners();
                     }
                     Err(error) => self.notice(NoticeLevel::Error, error),
                 }
                 Redraw::Immediate
+            }
+            AppEvent::ListenersRestored {
+                session,
+                saved,
+                opened,
+                failures,
+            } => {
+                let Some(agent) = self
+                    .agent
+                    .clone()
+                    .filter(|agent| agent.session_id() == session)
+                else {
+                    return Redraw::None;
+                };
+                for server in &opened {
+                    self.notice(
+                        NoticeLevel::Info,
+                        format!("reopened runner listener {}", server.endpoint()),
+                    );
+                }
+                if !failures.is_empty() {
+                    let text = format!(
+                        "The runner listener this session opened is gone and was not reopened: {}. Hands dialing it cannot reattach until runners listen is called again.",
+                        failures.join("; ")
+                    );
+                    self.notice(NoticeLevel::Error, text.clone());
+                    let tx = self.tx.clone();
+                    nanocode_platform::spawn_task(async move {
+                        if let Err(error) = agent.append_developer_message(text).await {
+                            drop(tx.send(AppEvent::Notice(
+                                NoticeLevel::Error,
+                                format!("could not tell the session its runner listener is gone: {error}"),
+                            )));
+                        }
+                    });
+                }
+                self.listeners = Some((session, saved));
+                self.sync_listeners();
+                Redraw::Immediate
+            }
+            AppEvent::SyncListeners => {
+                self.sync_listeners();
+                Redraw::None
             }
             AppEvent::Notice(level, text) => {
                 self.notice(level, text);
@@ -1442,6 +1498,7 @@ impl App {
             self.restore_side(side);
         }
         self.refresh_agents();
+        self.restore_listeners();
         self.notice(NoticeLevel::Info, ready.notice);
         let unavailable = self.host.runtime.computer_use_unavailable();
         if unavailable.is_some() && unavailable != self.computer_use_notice {
@@ -1599,6 +1656,9 @@ impl App {
             self.mapper
                 .set_runners(crate::events::runner_routes(&self.host.runtime));
         }
+        if event.kind == AgentEventKind::ToolResult {
+            self.sync_listeners();
+        }
         let mapped = self.mapper.apply(&mut self.transcript, event, delta);
         let shown = self.focus.and_then(|id| self.views.get(&id)).is_none();
         let redraw = if mapped.accepted.is_some()
@@ -1706,7 +1766,47 @@ impl App {
         self.after_turn();
     }
 
+    fn restore_listeners(&mut self) {
+        let Some(session) = self
+            .agent
+            .as_ref()
+            .map(|agent| agent.session_id().to_owned())
+        else {
+            return;
+        };
+        if self.host.config.store.is_none()
+            || self
+                .listeners
+                .as_ref()
+                .is_some_and(|(current, _)| *current == session)
+        {
+            return;
+        }
+        self.listeners = None;
+        let restored = listeners::restore(self.host.runtime.clone(), self.home.clone(), session);
+        let tx = self.tx.clone();
+        nanocode_platform::spawn_task(async move {
+            drop(tx.send(restored.await));
+        });
+    }
+
+    fn sync_listeners(&mut self) {
+        let Some((session, saved)) = &mut self.listeners else {
+            return;
+        };
+        let current = listeners::of_session(&self.host.runtime.runner_servers(), session);
+        if current == *saved {
+            return;
+        }
+        saved.clone_from(&current);
+        drop(
+            self.listener_writes
+                .send((listeners::path(&self.home, session), current)),
+        );
+    }
+
     fn after_turn(&mut self) {
+        self.sync_listeners();
         if self.quit || !matches!(self.turn, TurnState::Idle) || self.agent.is_none() {
             return;
         }
@@ -3181,6 +3281,9 @@ impl App {
             }
             crate::commands::RunnerAction::Listen { address, token } => {
                 let mut config = RunnerServerConfig::listen(address.to_string());
+                if let Some(agent) = &self.agent {
+                    config = config.session(agent.session_id());
+                }
                 if let Some(token) = token {
                     config = config.token(token);
                 }
@@ -3248,6 +3351,7 @@ impl App {
                         NoticeLevel::Info,
                         "stopped runner listeners".into(),
                     )));
+                    drop(tx.send(AppEvent::SyncListeners));
                 });
             }
         }

@@ -113,7 +113,8 @@ impl Tool for RunnerManagement {
                         mode,
                         call_timeout_ms,
                     } => {
-                        let mut config = RunnerServerConfig::listen(address);
+                        let mut config =
+                            RunnerServerConfig::listen(address).session(context.root_session_id());
                         if let Some(token) = token {
                             config = config.token(token);
                         }

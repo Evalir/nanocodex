@@ -66,6 +66,8 @@ pub(super) fn run(
             unseen: Unseen::Nothing,
             resumable: None,
             computer_use_notice: None,
+            listeners: None,
+            listener_writes: listeners::writer(tx.clone()),
             codex_callbacks: None,
             claude_callbacks: None,
             google_codes: None,
