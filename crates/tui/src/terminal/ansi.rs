@@ -319,6 +319,7 @@ pub(super) fn program_status(
         ProgramStatus::Working => "working",
         ProgramStatus::Done => "done",
         ProgramStatus::Blocked(Blocker::Auth) => "blocked:kind=auth",
+        ProgramStatus::Blocked(Blocker::Hand) => "blocked",
         ProgramStatus::Error => "error",
     };
     let start = bytes.len();
@@ -372,6 +373,7 @@ pub(crate) fn notification(
         ProgramStatus::Done => "Finished",
         ProgramStatus::Error => "Failed",
         ProgramStatus::Blocked(Blocker::Auth) => "Needs sign-in",
+        ProgramStatus::Blocked(Blocker::Hand) => "Waiting for a hand to connect",
     };
     let body = match reportable_title(title) {
         Some(title) => format!("{state}: {title}"),

@@ -920,6 +920,9 @@ impl App {
         {
             return ProgramStatus::Blocked(Blocker::Auth);
         }
+        if self.starting && self.host.runtime.runner_pool().awaiting_replacement() {
+            return ProgramStatus::Blocked(Blocker::Hand);
+        }
         if self.animating() {
             return ProgramStatus::Working;
         }

@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeMap, io};
 
 use nanocode_tui::{
-    terminal::{ProgramStatus, ProgramStatusRecord, TerminalSession},
+    terminal::{Blocker, ProgramStatus, ProgramStatusRecord, TerminalSession},
     tree::{NodeStatus, TreeNode},
 };
 
@@ -51,7 +51,8 @@ impl App {
 
     fn program_status_message(&self, status: ProgramStatus) -> Cow<'_, str> {
         let message = match &self.turn {
-            _ if matches!(status, ProgramStatus::Blocked(_)) => "Needs sign-in",
+            _ if status == ProgramStatus::Blocked(Blocker::Auth) => "Needs sign-in",
+            _ if status == ProgramStatus::Blocked(Blocker::Hand) => "Waiting for a hand to connect",
             TurnState::Idle if self.starting => "connecting…",
             TurnState::Idle => match &self.unseen {
                 Unseen::Done(answer) | Unseen::Failed(answer) => answer,
@@ -71,8 +72,9 @@ impl App {
                     None => format!("{reason} (retrying · attempt {attempt})"),
                 });
             }
+            _ if let Some(activity) = self.mapper.tool_activity() => activity,
             TurnState::External(_) => "Working (woken by a finished subagent)",
-            _ => "Working",
+            _ => "Thinking",
         };
         Cow::Borrowed(message)
     }

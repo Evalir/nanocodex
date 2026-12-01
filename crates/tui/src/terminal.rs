@@ -146,6 +146,7 @@ impl ProgramStatusRecord {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Blocker {
     Auth,
+    Hand,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -669,6 +670,12 @@ impl TerminalSession {
         }
         let alert = match self.options.notifications {
             Notifications::Off => return Ok(()),
+            Notifications::Auto
+                if self.supports_program_status()
+                    && std::env::var("TERM_PROGRAM").as_deref() == Ok("rex") =>
+            {
+                return Ok(());
+            }
             Notifications::Auto => auto_alert(),
             Notifications::Osc9 => Alert::Osc9,
             Notifications::Osc777 => Alert::Osc777,

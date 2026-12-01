@@ -239,6 +239,7 @@ pub struct EventMapper {
     restarted: Vec<(Option<u64>, usize)>,
     reasoning: HashMap<u64, usize>,
     tools: HashMap<String, usize>,
+    active_tools: Vec<(String, &'static str)>,
     links: HashMap<String, CodeLink>,
     waits: HashMap<String, String>,
     agents: HashMap<String, String>,
@@ -405,6 +406,7 @@ impl EventMapper {
         self.restarted.clear();
         self.reasoning.clear();
         self.tools.clear();
+        self.active_tools.clear();
         self.names.clear();
     }
 
@@ -464,6 +466,10 @@ impl EventMapper {
 
     pub const fn retry(&self) -> Option<&Retry> {
         self.retry.as_ref()
+    }
+
+    pub fn tool_activity(&self) -> Option<&'static str> {
+        self.active_tools.last().map(|(_, activity)| *activity)
     }
 
     pub fn take_undelivered(&mut self) -> Vec<String> {
@@ -845,6 +851,14 @@ impl EventMapper {
         let mut cell = ToolCell::new(call_id.clone(), name.clone());
         describe_tool(&mut cell, &name, &arguments);
         self.annotate(&mut cell, &name, &arguments);
+        let activity = match cell.name.as_str() {
+            "run" => "Running a command",
+            "code" => "Running a code cell",
+            "patch" | "edit" | "write" => "Editing files",
+            "read" => "Reading files",
+            _ => "Running a tool",
+        };
+        self.active_tools.push((call_id.clone(), activity));
         self.reasoning.clear();
         self.names.insert(call_id.clone(), name.clone());
         if name == "wait"
@@ -951,6 +965,7 @@ impl EventMapper {
 
     fn tool_result(&mut self, transcript: &mut Transcript, payload: &Value) {
         let call_id = payload["call_id"].as_str().unwrap_or_default();
+        self.active_tools.retain(|(id, _)| id != call_id);
         let name = payload["tool"]
             .as_str()
             .map(str::to_owned)

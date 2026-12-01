@@ -202,7 +202,7 @@ pub enum NotifyArg {
 impl NotifyArg {
     const ALL: [Self; 5] = [Self::Auto, Self::Osc9, Self::Osc777, Self::Bell, Self::Off];
     const CHOICES: [Choice; 5] = [
-        Choice::new("auto").help("A desktop notification in terminals known to show one (OSC 777 in Ghostty and terminals that answer OSC 7501, such as Rex; OSC 9 in iTerm2, WezTerm, Warp and Kitty), the bell elsewhere"),
+        Choice::new("auto").help("Use Rex Activity in Rex when available, desktop notifications in other supported terminals, and the bell elsewhere"),
         Choice::new("osc9").help("A desktop notification with OSC 9"),
         Choice::new("osc777").help("A desktop notification with a title, with OSC 777"),
         Choice::new("bell").help("The terminal bell"),
@@ -435,7 +435,7 @@ const SESSION: Group = Group::new(&[
     Argument::value("notify", "METHOD", Parser::Choice(&NotifyArg::CHOICES))
         .long("notify")
         .env("NANOCODE_NOTIFY")
-        .help("How to notify when a turn finishes, fails or needs sign-in while the terminal is unfocused: auto (the default), osc9, osc777, bell or off"),
+        .help("Notify when Nanocode finishes, fails or needs attention while the terminal is unfocused. Choose auto (the default), osc9, osc777, bell or off."),
     Argument::value("codex_orchestration", "MODE", Parser::Choice(&CodexOrchestrationArg::CHOICES))
         .long("codex-orchestration")
         .env("NANOCODE_CODEX_ORCHESTRATION")
