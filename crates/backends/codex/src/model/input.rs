@@ -8,7 +8,7 @@ use nanocode_code_mode::contract::{ToolOutputBody, ToolOutputContent};
 use nanocode_tool_host::Tools;
 use serde_json::Value;
 
-use super::context::ContextSnapshot;
+use super::context::{ContextSnapshot, HOST_INSTRUCTIONS_ID_PREFIX, permissions_instructions};
 
 pub(in crate::model) fn task_input(
     config: &ModelConfig,
@@ -95,19 +95,18 @@ pub(in crate::model) fn developer_context(config: &ModelConfig) -> ResponseItem 
 }
 
 pub(in crate::model) fn host_context(instructions: String) -> ResponseItem {
-    ResponseItem::message(
+    let mut item = ResponseItem::message(
         MessageRole::Developer,
         [ContentItem::input_text(instructions)],
-    )
-}
-
-fn permissions_instructions() -> String {
-    let sandbox =
-        include_str!("prompts/danger_full_access.md").replace("{{ network_access }}", "enabled");
-    format!(
-        "<permissions instructions>\n{sandbox}{}</permissions instructions>",
-        include_str!("prompts/never.md"),
-    )
+    );
+    item.set_id(Some(
+        format!(
+            "{HOST_INSTRUCTIONS_ID_PREFIX}{}",
+            nanocode_platform::uuid_v7()
+        )
+        .into(),
+    ));
+    item
 }
 
 pub(crate) fn custom_tool_output(call_id: String, output: ToolOutputBody) -> ResponseItem {

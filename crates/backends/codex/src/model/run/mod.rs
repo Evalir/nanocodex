@@ -371,10 +371,7 @@ impl ModelRun {
             context_source.with_fallback_global(checkpoint.global_instructions.clone());
         let global_instructions = context_source.global_instructions();
         let mut context = ContextState::new(selected_agents_md, checkpoint.context_baseline);
-        context.restore_host_instructions(
-            checkpoint.conversation.managed.history(),
-            &config.host_instructions(),
-        );
+        context.restore_host_instructions(&checkpoint.conversation.managed, &config);
         Self {
             events,
             provider_session_id,

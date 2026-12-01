@@ -201,10 +201,9 @@ impl ModelRun {
                 .map(Arc::<str>::from),
             saved.context_baseline,
         );
-        session.context.restore_host_instructions(
-            session.conversation.managed.history(),
-            &self.config.host_instructions(),
-        );
+        session
+            .context
+            .restore_host_instructions(&session.conversation.managed, &self.config);
         saved.stats.last_response_id = None;
         saved.stats.usage.cost = UsageCost::restored(saved.usage_reported, saved.usage_cost);
         saved.stats.warmup_usage.cost =
