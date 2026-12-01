@@ -246,14 +246,20 @@ async fn codex(tx: UnboundedSender<AppEvent>, mut callbacks: Receiver<String>) {
         Ok(path) => path,
         Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
     };
-    let login = match ChatGptLogin::start(path).await {
+    let login = match ChatGptLogin::start_with_paste_fallback(path).await {
         Ok(login) => login,
         Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
     };
-    notice(
-        NoticeLevel::Info,
-        Pasting::Codex.instructions(login.authorization_url()),
-    );
+    let instructions = if login.requires_paste() {
+        format!(
+            "{}\nLocal callback ports are unavailable. After sign-in, copy the localhost \
+             address from the browser and paste it here with /login codex URL.",
+            browser_notice("ChatGPT sign-in", login.authorization_url(), false),
+        )
+    } else {
+        Pasting::Codex.instructions(login.authorization_url())
+    };
+    notice(NoticeLevel::Info, instructions);
     match login
         .complete_with_paste(async move { callbacks.recv().await })
         .await

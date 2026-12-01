@@ -34,7 +34,8 @@ const OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OAUTH_SCOPE: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
 const CALLBACK_PATH: &str = "/auth/callback";
-const CALLBACK_PORTS: [u16; 2] = [1455, 1457];
+const DEFAULT_CALLBACK_PORT: u16 = 1455;
+const CALLBACK_PORTS: [u16; 2] = [DEFAULT_CALLBACK_PORT, 1457];
 const REFRESH_EARLY_SECONDS: i64 = 5 * 60;
 const LOGIN_TIMEOUT: Duration = Duration::from_mins(5);
 const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -132,7 +133,7 @@ pub struct ChatGptLogin {
     state: String,
     code_verifier: String,
     auth_file: PathBuf,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     client: nanocode_http::Client,
 }
 
@@ -156,7 +157,17 @@ impl ChatGptLogin {
     }
 
     async fn start_with_issuer(auth_file: PathBuf, issuer: &str) -> Result<Self, ChatGptAuthError> {
-        login::start_with_issuer(auth_file, issuer).await
+        login::start_with_issuer(auth_file, issuer, false).await
+    }
+
+    pub async fn start_with_paste_fallback(
+        auth_file: impl Into<PathBuf>,
+    ) -> Result<Self, ChatGptAuthError> {
+        login::start_with_issuer(auth_file.into(), AUTH_ISSUER, true).await
+    }
+
+    pub fn requires_paste(&self) -> bool {
+        self.listener.is_none()
     }
 
     #[must_use]
@@ -165,6 +176,9 @@ impl ChatGptLogin {
     }
 
     pub async fn complete(self) -> Result<ChatGptAuthStatus, ChatGptAuthError> {
+        if self.requires_paste() {
+            return Err(ChatGptAuthError::CallbackUnavailable);
+        }
         self.complete_with_paste(std::future::pending()).await
     }
 
