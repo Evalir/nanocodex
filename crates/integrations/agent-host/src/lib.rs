@@ -416,7 +416,9 @@ impl RunnerServices for Services {
         Box::pin(async move { self.runner_pool().listen(config).await })
     }
     fn runner_events(&self) -> nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent> {
-        self.runner_pool().subscribe()
+        let events = self.pool.subscribe();
+        self.agents.activate();
+        events
     }
     fn list_runners(&self) -> Vec<RunnerInfo> {
         self.runner_pool().list()
