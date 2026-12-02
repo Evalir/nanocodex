@@ -37,6 +37,10 @@ pub enum Mutation {
     PartitionsInline,
     RowsEvictsWritten,
     RowsFoldReloads,
+    ChunksCopied,
+    StateFormatForgotten,
+    MigrationReordered,
+    MergedResident,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -47,6 +51,10 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub(crate) fn chunks_copied() -> bool {
+    mutated(Mutation::ChunksCopied)
 }
 
 std::thread_local! {

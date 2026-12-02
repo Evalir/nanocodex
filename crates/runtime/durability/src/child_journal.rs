@@ -874,7 +874,52 @@ impl ChildJournalStore for PeekedJournal {
     }
 }
 
+struct FactsJournal;
+
+fn keeps_only_facts() -> std::io::Error {
+    std::io::Error::other(
+        "a minimum write set session keeps only facts; its subagent journal is never written",
+    )
+}
+
+impl ChildJournalStore for FactsJournal {
+    fn load(&self) -> BackendFuture<std::io::Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn save(
+        &self,
+        _payload: String,
+        _records: Vec<(Arc<str>, Arc<str>)>,
+    ) -> BackendFuture<std::io::Result<()>> {
+        Box::pin(async { Err(keeps_only_facts()) })
+    }
+
+    fn save_deferred(&self) -> BackendFuture<std::io::Result<Option<DeferredJournal>>> {
+        Box::pin(async { Err(keeps_only_facts()) })
+    }
+
+    fn load_record(&self, _key: String) -> BackendFuture<std::io::Result<String>> {
+        Box::pin(async { Err(keeps_only_facts()) })
+    }
+
+    fn records_children(&self) -> bool {
+        false
+    }
+
+    fn keeps_only_facts(&self) -> bool {
+        true
+    }
+}
+
+fn facts_journal() -> ChildJournal {
+    ChildJournal::new(Arc::new(FactsJournal))
+}
+
 pub(crate) fn peeked_journal(store: SharedStore, root_state_id: &str) -> ChildJournal {
+    if store.facts_only() {
+        return facts_journal();
+    }
     let (writes, _) = mpsc::unbounded_channel();
     ChildJournal::new(Arc::new(PeekedJournal(SharedJournal {
         state_id: Arc::from(format!("{root_state_id}:subagents")),
@@ -886,6 +931,9 @@ pub(crate) fn peeked_journal(store: SharedStore, root_state_id: &str) -> ChildJo
 }
 
 pub(crate) fn child_journal(store: SharedStore, root_state_id: &str) -> ChildJournal {
+    if store.facts_only() {
+        return facts_journal();
+    }
     journal(store, format!("{root_state_id}:subagents"), None)
 }
 
@@ -893,7 +941,7 @@ pub(crate) fn seeded_child_journal(
     store: SharedStore,
     root_state_id: &str,
 ) -> (ChildJournal, JournalSeed) {
-    if !store.batches_companion_acquisition() {
+    if store.facts_only() || !store.batches_companion_acquisition() {
         return (child_journal(store, root_state_id), JournalSeed(None));
     }
     let state_id = format!("{root_state_id}:subagents");

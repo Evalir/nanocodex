@@ -7,7 +7,7 @@ use std::{
 use nanocode::agent::events::{AgentEvent, AgentEventKind, TextDeltaRef};
 use nanocode_observability::TUI_TARGET;
 use nanocode_tui::{
-    format::{humanize_tool, shorten_home},
+    format::{escape_terminal_controls_inline, humanize_tool, shorten_home},
     transcript::{CellKind, NoticeLevel, ToolBody, ToolCell, ToolStatus, Transcript},
 };
 use serde_json::Value;
@@ -297,23 +297,56 @@ pub struct Usage {
     pub turns: u64,
 }
 
-pub fn retry_reason(payload: &Value) -> String {
+fn retry_reason(payload: &Value, error: &str) -> String {
     plain_error(
-        payload["error"].as_str().unwrap_or_default(),
+        error,
         payload["error_class"].as_str(),
         payload["throttled"].as_bool() == Some(true),
     )
 }
 
 pub fn retry_notice(payload: &Value) -> String {
+    let error = payload["error"].as_str().unwrap_or_default();
+    format_retry_notice(payload, &retry_reason(payload, error), error)
+}
+
+fn retry_error_detail(error: &str) -> Option<String> {
+    let error = error.trim_start();
+    let (prefix, body) = if error.starts_with('{') {
+        ("", error)
+    } else {
+        error.split_once(": ")?
+    };
+    let body: Value = serde_json::from_str(body).ok()?;
+    let message = body["error"]["message"]
+        .as_str()
+        .or_else(|| body["message"].as_str())
+        .or_else(|| body["error"].as_str())
+        .and_then(|message| {
+            message
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+        });
+    let status = prefix
+        .rsplit_once("HTTP ")
+        .and_then(|(_, status)| status.parse::<u16>().ok());
+    Some(match (status, message) {
+        (Some(status), Some(message)) => format!("HTTP {status}: {message}"),
+        (Some(status), None) => format!("HTTP {status}"),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => prefix.to_owned(),
+    })
+}
+
+fn format_retry_notice(payload: &Value, reason: &str, error: &str) -> String {
     let attempt = payload["attempt"].as_u64().unwrap_or_default();
     let delay = Duration::from_nanos(payload["delay_ns"].as_u64().unwrap_or_default());
-    let error = payload["error"].as_str().unwrap_or_default();
     let tries = match payload["max_attempts"].as_u64() {
         Some(max) => format!("attempt {attempt} of {max}"),
         None => format!("attempt {attempt}"),
     };
-    let reason = retry_reason(payload);
     let detail = error.lines().next().unwrap_or_default().trim();
     let detail = if detail.is_empty() || detail == reason {
         String::new()
@@ -681,16 +714,23 @@ impl EventMapper {
             AgentEventKind::ModelAttemptRetrying => {
                 self.restart(payload["model_call_index"].as_u64());
                 let delay = Duration::from_nanos(payload["delay_ns"].as_u64().unwrap_or_default());
+                let error = payload["error"].as_str().unwrap_or_default();
+                let message = retry_error_detail(error);
+                let detail = message.as_deref().unwrap_or(error);
+                let reason = retry_reason(&payload, detail);
+                let notice = format_retry_notice(&payload, &reason, detail);
                 self.retry = Some(Retry {
-                    reason: retry_reason(&payload),
+                    reason: message
+                        .as_deref()
+                        .filter(|message| !message.is_empty())
+                        .map_or(reason, |message| {
+                            escape_terminal_controls_inline(message).into_owned()
+                        }),
                     at: Instant::now() + delay,
                     attempt: payload["attempt"].as_u64().unwrap_or_default(),
                     attempts: payload["max_attempts"].as_u64(),
                 });
-                transcript.push(CellKind::Notice(
-                    NoticeLevel::Warning,
-                    retry_notice(&payload),
-                ));
+                transcript.push(CellKind::Notice(NoticeLevel::Warning, notice));
                 true
             }
             AgentEventKind::ModelCompactionStarted => {

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 pub const AGENT_EVENT_PROTOCOL_VERSION: u32 = 1;
 
@@ -16,7 +15,7 @@ pub struct AgentEvent {
     #[serde(rename = "type")]
     pub kind: AgentEventKind,
 
-    pub payload: Arc<RawValue>,
+    pub payload: super::EventPayload,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -217,7 +216,7 @@ impl AgentEvent {
             | AgentEventKind::ModelConnectionStarted
             | AgentEventKind::ModelConnectionCompleted
             | AgentEventKind::ModelConnectionFailed => {
-                AgentEventData::Transport(TransportEvent::new(self.kind, Arc::clone(&self.payload)))
+                AgentEventData::Transport(TransportEvent::new(self.kind, self.payload.clone()))
             }
         })
     }

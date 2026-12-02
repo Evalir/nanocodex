@@ -109,6 +109,9 @@ pub trait HostServices: Send + Sync + 'static {
         &self,
         remote: bool,
     ) -> BackendFuture<Result<Vec<Arc<dyn nanocode_tool_contracts::Tool>>>>;
+    fn direct_code_tools(&self) -> Arc<[String]> {
+        Arc::from([])
+    }
     fn prepare_tools(
         &self,
         handle: &AgentHandle,
@@ -166,6 +169,7 @@ pub trait NativeDefaults: RuntimeDefaults {
     type RunnerServerConfig;
     fn computer(&mut self, computer: Option<Self::Computer>);
     fn tool_environment(&mut self, environment: Vec<(std::ffi::OsString, std::ffi::OsString)>);
+    fn direct_code_tools(&mut self, _names: Vec<String>) {}
     fn runner_management(&mut self, enabled: bool);
     fn without_runners(&mut self) {}
     fn runner(&mut self, runner: Self::Runner);

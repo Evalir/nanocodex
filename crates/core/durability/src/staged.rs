@@ -59,7 +59,7 @@ impl Staged {
             })
             .map(|(key, value)| StoreRecord {
                 key: key.clone(),
-                value: Arc::clone(value),
+                value: Arc::clone(value).into(),
             })
             .collect()
     }
@@ -373,10 +373,14 @@ impl StagedWrites {
         for (key, value) in written {
             match staged.records.get(key) {
                 None => {
-                    staged.records.insert(key.to_owned(), Arc::clone(value));
+                    staged
+                        .records
+                        .insert(key.to_owned(), (*value).clone().into_arc());
                 }
                 Some(kept) if kept.is_empty() && !value.is_empty() => {
-                    staged.records.insert(key.to_owned(), Arc::clone(value));
+                    staged
+                        .records
+                        .insert(key.to_owned(), (*value).clone().into_arc());
                     staged.stored.remove(key);
                 }
                 Some(_) => {}

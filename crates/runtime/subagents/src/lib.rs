@@ -8,6 +8,7 @@ mod capacity;
 pub use capacity::SpawnQueued;
 mod diagnostics;
 mod durable;
+pub mod facts;
 pub use durable::{
     MemorySubagentStore, RestoreReport, SubagentStore, SubagentStoreFuture, checkpoint_key,
 };
@@ -45,8 +46,8 @@ pub use runtime::{
     parse_completion_prompt, resumable_sessions,
 };
 pub use tools::{
-    AgentStartReport, AgentTask, AgentToolResult, install_tools, start_agent, start_agent_with,
-    start_agents, start_agents_observed, start_fork_agent,
+    AgentStartReport, AgentTask, AgentToolResult, install_tools, reopen_facts, start_agent,
+    start_agent_called, start_agent_with, start_agents, start_agents_observed, start_fork_agent,
 };
 
 pub const DEFAULT_MAX_SUBAGENTS: usize = usize::MAX;

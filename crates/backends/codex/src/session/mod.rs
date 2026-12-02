@@ -168,6 +168,7 @@ impl CommittedSession {
             thinking: Some(self.thinking),
             service_tier: Some(self.service_tier),
             reasoning_mode: Some(self.reasoning_mode),
+            continuation: None,
         }
     }
 }
@@ -212,6 +213,9 @@ pub struct SessionSnapshot {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_mode: Option<crate::ReasoningMode>,
+
+    #[serde(skip)]
+    continuation: Option<(String, usize)>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -358,6 +362,48 @@ impl fmt::Debug for SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a facts-only session names each field its fold holds"
+    )]
+    pub(crate) fn from_facts(
+        model: String,
+        lineage_id: String,
+        prompt_cache_key: String,
+        workspace: String,
+        request_prefix: Option<Arc<[ResponseItem]>>,
+        canonical_context: ResponseItem,
+        history: ResponseHistory,
+        client_authored: std::collections::BTreeSet<String>,
+        settings: Option<crate::durability::Settings>,
+        reasoning: crate::reasoning::ReasoningState,
+    ) -> Self {
+        Self {
+            version: SESSION_SNAPSHOT_VERSION,
+            model,
+            lineage_id,
+            prompt_cache_key,
+            workspace,
+            base_instructions: None,
+            request_prefix,
+            canonical_context,
+            history,
+            client_authored,
+            context_snapshot: None,
+            context_usage: None,
+            reasoning,
+            thinking: settings.map(|settings| settings.thinking),
+            service_tier: settings.map(|settings| settings.service_tier),
+            reasoning_mode: settings.map(|settings| settings.reasoning_mode),
+            continuation: None,
+        }
+    }
+
+    pub(crate) fn continuing(mut self, continuation: Option<(String, usize)>) -> Self {
+        self.continuation = continuation;
+        self
+    }
+
     pub(crate) const fn shared_history(&self) -> &ResponseHistory {
         &self.history
     }
@@ -492,6 +538,9 @@ impl SessionSnapshot {
                 checkpoint.restore_reasoning(self.reasoning.clone());
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
+                }
+                if let Some((previous_response_id, delta_start)) = &self.continuation {
+                    checkpoint.restore_continuation(previous_response_id, *delta_start)?;
                 }
                 Ok::<_, NanocodeError>(checkpoint)
             })

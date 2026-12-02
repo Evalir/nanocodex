@@ -108,6 +108,11 @@ impl SqlRequests {
         Self { host }
     }
 
+    pub const SCHEMA: nanocode_durability_core::Schema = nanocode_durability_core::Schema {
+        component: COMPONENT,
+        migrations: &[TABLE],
+    };
+
     pub async fn migrate(host: &dyn Sql) -> Result<Migrated, StoreError> {
         Migrated::migrate(host, COMPONENT, &[TABLE]).await
     }

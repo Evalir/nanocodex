@@ -3,7 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
     path::Path,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,6 +18,8 @@ use nanocode_sync::{mpsc, oneshot};
 use nanocode_process_contracts::{MIN_REDACTED_SECRET_BYTES, REDACTED, Redactor};
 #[cfg(unix)]
 use nanocode_sys::libc;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 
 use super::selection::Shell;
 
@@ -96,14 +98,41 @@ impl Exit {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Completion {
+    code: i32,
+    killed: bool,
+}
+
+impl Completion {
+    fn native(status: ExitStatus, code: i32) -> Self {
+        #[cfg(unix)]
+        let killed = status.signal() == Some(libc::SIGKILL);
+        #[cfg(not(unix))]
+        let killed = {
+            let _ = status;
+            false
+        };
+        Self { code, killed }
+    }
+
+    pub(super) fn piped(status: ExitStatus) -> Self {
+        Self::native(status, exit_code(status))
+    }
+
+    pub(super) const fn killed(self) -> bool {
+        self.killed
+    }
+}
+
 enum Reaping {
-    Waiting(JoinHandle<io::Result<i32>>),
-    Reaped(io::Result<i32>),
+    Waiting(JoinHandle<io::Result<Completion>>),
+    Reaped(io::Result<Completion>),
 }
 
 impl ProcessChild {
     pub(super) fn new(
-        mut try_wait: impl FnMut() -> io::Result<Option<i32>> + Send + 'static,
+        mut try_wait: impl FnMut() -> io::Result<Option<Completion>> + Send + 'static,
         pid: u32,
         io_driver_available: bool,
     ) -> Self {
@@ -208,7 +237,10 @@ impl ProcessChild {
                 }
             };
             reaped.mark();
-            result
+            result.map(|code| Completion {
+                code,
+                killed: false,
+            })
         });
         Self {
             reaping: Reaping::Waiting(wait),
@@ -232,7 +264,11 @@ impl ProcessChild {
     }
 
     pub(super) async fn wait(&mut self) -> io::Result<i32> {
-        fn copy(result: &io::Result<i32>) -> io::Result<i32> {
+        self.completion().await.map(|status| status.code)
+    }
+
+    pub(super) async fn completion(&mut self) -> io::Result<Completion> {
+        fn copy(result: &io::Result<Completion>) -> io::Result<Completion> {
             match result {
                 Ok(status) => Ok(*status),
                 Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
@@ -259,11 +295,11 @@ impl Drop for ProcessChild {
 
 pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-type Reply = oneshot::Sender<io::Result<()>>;
+type Reply<T> = oneshot::Sender<io::Result<T>>;
 
 enum GroupCommand {
-    Interrupt(Reply),
-    Terminate(Option<Reply>),
+    Interrupt(Reply<()>),
+    Terminate(Option<Reply<bool>>),
 }
 
 impl GroupCommand {
@@ -271,7 +307,7 @@ impl GroupCommand {
         match self {
             Self::Interrupt(reply) => drop(reply.send(guard.interrupt())),
             Self::Terminate(reply) => {
-                let result = guard.terminate_and_disarm();
+                let result = guard.signal_and_disarm();
                 if let Some(reply) = reply {
                     drop(reply.send(result));
                 }
@@ -284,20 +320,24 @@ impl GroupCommand {
 pub(super) struct SharedProcessGroup(mpsc::UnboundedSender<GroupCommand>);
 
 impl SharedProcessGroup {
-    async fn request(&self, command: impl FnOnce(Reply) -> GroupCommand) -> io::Result<()> {
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> GroupCommand,
+        unavailable: T,
+    ) -> io::Result<T> {
         let (reply, response) = oneshot::channel();
         if self.0.send(command(reply)).is_err() {
-            return Ok(());
+            return Ok(unavailable);
         }
-        response.await.unwrap_or(Ok(()))
+        response.await.unwrap_or(Ok(unavailable))
     }
 
     pub(super) async fn interrupt(&self) -> io::Result<()> {
-        self.request(GroupCommand::Interrupt).await
+        self.request(GroupCommand::Interrupt, ()).await
     }
 
-    pub(super) async fn terminate(&self) -> io::Result<()> {
-        self.request(|reply| GroupCommand::Terminate(Some(reply)))
+    pub(super) async fn terminate(&self) -> io::Result<bool> {
+        self.request(|reply| GroupCommand::Terminate(Some(reply)), false)
             .await
     }
 
@@ -448,7 +488,7 @@ fn spawn_pipes(
         stderr: child.stderr.take(),
     };
     let child = ProcessChild::new(
-        move || child.try_wait().map(|status| status.map(exit_code)),
+        move || child.try_wait().map(|status| status.map(Completion::piped)),
         pid,
         true,
     );
@@ -492,9 +532,9 @@ fn spawn_pty(
     let reader = std::fs::File::from(controller.try_clone()?);
     let child = ProcessChild::new(
         move || {
-            child
-                .try_wait()
-                .map(|status| status.map(|status| status.code().unwrap_or(1)))
+            child.try_wait().map(|status| {
+                status.map(|status| Completion::native(status, status.code().unwrap_or(1)))
+            })
         },
         pid,
         false,
@@ -545,9 +585,7 @@ fn end_input(writer: &mut std::fs::File) {
 }
 
 #[cfg(unix)]
-pub(super) fn exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-
+fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
         .or_else(|| status.signal().map(|signal| 128_i32.saturating_add(signal)))
@@ -555,7 +593,7 @@ pub(super) fn exit_code(status: std::process::ExitStatus) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn exit_code(status: std::process::ExitStatus) -> i32 {
+fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
@@ -608,34 +646,34 @@ impl ProcessGroupGuard {
 
     #[cfg(not(unix))]
     pub(super) fn interrupt(&self) -> io::Result<()> {
-        self.terminate()
+        self.terminate().map(drop)
     }
 
     #[cfg(unix)]
-    fn terminate(&self) -> io::Result<()> {
+    fn terminate(&self) -> io::Result<bool> {
         let process_group = match &self.guarded {
-            None => return Ok(()),
+            None => return Ok(false),
             Some(Guarded::Group(process_group)) => *process_group,
             #[cfg(unix)]
             Some(Guarded::Running(running)) => {
                 running.stop();
-                return Ok(());
+                return Ok(false);
             }
         };
         for signal in [libc::SIGSTOP, libc::SIGKILL] {
             match nanocode_platform::unix::signal_group(process_group, signal) {
                 Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(windows)]
-    fn terminate(&self) -> io::Result<()> {
+    fn terminate(&self) -> io::Result<bool> {
         let Some(Guarded::Group(process_group)) = &self.guarded else {
-            return Ok(());
+            return Ok(false);
         };
 
         std::process::Command::new("taskkill.exe")
@@ -644,12 +682,12 @@ impl ProcessGroupGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|_| ())
+            .map(|_| false)
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn terminate(&self) -> io::Result<()> {
-        Ok(())
+    fn terminate(&self) -> io::Result<bool> {
+        Ok(false)
     }
 
     pub(super) fn disarm(&mut self) {
@@ -657,6 +695,10 @@ impl ProcessGroupGuard {
     }
 
     pub fn terminate_and_disarm(&mut self) -> io::Result<()> {
+        self.signal_and_disarm().map(drop)
+    }
+
+    fn signal_and_disarm(&mut self) -> io::Result<bool> {
         let result = self.terminate();
         self.disarm();
         result

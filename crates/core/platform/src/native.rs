@@ -35,6 +35,9 @@ pub trait Host: Send + Sync + 'static {
     fn lend(&self) -> Option<Lent> {
         None
     }
+    fn drives_blocking(&self) -> bool {
+        false
+    }
 }
 
 /// A thread's share of the host, carried to a thread that works for it while it waits.
@@ -324,5 +327,10 @@ pub fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> nanocode_executor::JoinHandle<T> {
     let work: Box<dyn FnOnce() -> T + Send + 'static> = Box::new(work);
-    nanocode_executor::spawn_blocking(work)
+    match host().filter(|host| host.drives_blocking()) {
+        Some(host) => nanocode_executor::spawn_with(async move { work() }.pinned(), |driven| {
+            host.spawn(driven);
+        }),
+        None => nanocode_executor::spawn_blocking(work),
+    }
 }

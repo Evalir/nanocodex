@@ -344,6 +344,11 @@ pub(super) fn run_rounds<'a>(
             }
             if !replaying_boundary
                 && index > 0
+                && (cursor
+                    .unresolved
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at != index)
+                    || crate::sim::mutated(crate::sim::Mutation::CompactionBeforeReplay))
                 && conversation.allows_auto_compaction()
                 && !conversation.messages.is_empty()
                 && conversation.active_context_tokens >= cursor.threshold
@@ -404,14 +409,32 @@ pub(super) fn run_rounds<'a>(
             let mut compacted = false;
             let mut attempted_scope = String::new();
             let response = loop {
+                if let Some((_, message)) =
+                    cursor.unresolved.as_ref().filter(|(at, _)| *at == index)
+                {
+                    break Ok(ResponseOutcome {
+                        hedge: HedgeOutcome::Unneeded,
+                        message: message.clone(),
+                        record: None,
+                        upgrade: None,
+                        replayed: true,
+                    });
+                }
                 state
                     .sync_facts(
-                        &cursor.template,
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        (&cursor.template, cursor.wire_profile.as_ref()),
                         (
                             conversation.container.as_deref(),
                             previous_message_id.as_deref(),
                         ),
                         &pending,
+                    )
+                    .await?;
+                state
+                    .sync_standing(
+                        cursor.operation.as_deref().unwrap_or_default(),
+                        conversation,
                     )
                     .await?;
                 let effect = cursor.effect(state, &step);
@@ -666,20 +689,26 @@ pub(super) fn run_rounds<'a>(
                 conversation.recovery_notices.push(upgrade.notice);
             }
             let record = response.record;
+            let skips = response.replayed
+                && crate::sim::mutated(crate::sim::Mutation::EscalationReplaySkipped);
             let mut response = response.message;
             let assistant = Message {
                 role: Role::Assistant,
                 content: std::mem::take(&mut response.content),
                 output_config: None,
             };
-            let (assistant, assistant_view) = match record {
-                Some(record) => HistoryMessage::recorded_view(assistant, record),
+            let (assistant, assistant_view, inputs) = match record {
+                Some(record) => {
+                    HistoryMessage::recorded_view(assistant, record, state.memory_budget.is_some())
+                }
                 None => {
                     let assistant = HistoryMessage::from(assistant);
                     let view = assistant.view();
-                    (assistant, view)
+                    let inputs = super::history::tool_inputs(&view);
+                    (assistant, view, inputs)
                 }
             };
+            let mut call_inputs = inputs.into_iter().map(Some).collect::<Vec<_>>();
             state.publish_side_view(Some(pending.iter().chain([&assistant]).cloned().collect()));
             if cursor.model_step_offset == 0 {
                 cursor.model_step_offset = 1;
@@ -887,9 +916,7 @@ pub(super) fn run_rounds<'a>(
                                 citations.extend(items.iter().cloned());
                             }
                         }
-                        ContentBlock::ToolUse {
-                            id, name, input, ..
-                        } => {
+                        ContentBlock::ToolUse { id, name, .. } => {
                             if !matches!(
                                 response.stop_reason,
                                 Some(StopReason::ToolUse | StopReason::MaxTokens)
@@ -943,7 +970,7 @@ pub(super) fn run_rounds<'a>(
                             } else {
                                 state.handlers.get(name)
                             };
-                            tool_calls.push((id, name, input, handler));
+                            tool_calls.push((id, name, (), handler));
                         }
                         ContentBlock::Thinking { .. }
                         | ContentBlock::RedactedThinking { .. }
@@ -978,7 +1005,14 @@ pub(super) fn run_rounds<'a>(
                 Ok((tool_calls, text, citations))
             })();
             let (tool_calls, text, citations) = match validated {
-                Ok(validated) => validated,
+                Ok(validated) => {
+                    assert_eq!(
+                        validated.0.len(),
+                        call_inputs.len(),
+                        "every tool call has its input"
+                    );
+                    validated
+                }
                 Err(error) => {
                     if has_server_effects || unfinished_server_turn_start(&pending).is_some() {
                         const EVIDENCE_LIMIT: usize = 64 * 1024;
@@ -1056,7 +1090,10 @@ pub(super) fn run_rounds<'a>(
                     let mut writes = journal.take();
                     let mut calls = nanocode_sync::InOrder::new();
                     for position in batch {
-                        let (id, name, input, handler) = &tool_calls[position];
+                        let (id, name, (), handler) = &tool_calls[position];
+                        let input = call_inputs[position]
+                            .take()
+                            .expect("a tool input is dispatched once");
                         let cursor = &cursor;
                         let writes = std::mem::take(&mut writes);
                         calls.push(async move {
@@ -1097,7 +1134,10 @@ pub(super) fn run_rounds<'a>(
                     let mut calls = nanocode_sync::InOrder::new();
                     let mut remaining = batch.len();
                     for position in batch {
-                        let (id, name, input, handler) = &tool_calls[position];
+                        let (id, name, (), handler) = &tool_calls[position];
+                        let input = call_inputs[position]
+                            .take()
+                            .expect("a tool input is dispatched once");
                         let cursor = &cursor;
                         calls.push(async move {
                             let result = if cancel.is_cancelled() {
@@ -1165,7 +1205,7 @@ pub(super) fn run_rounds<'a>(
             pending.push(assistant.clone());
             if has_tool_calls {
                 let results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
-                if state.escalation.is_some() && !conversation.escalated {
+                if state.escalation.is_some() && !conversation.escalated && !skips {
                     for result in &results {
                         conversation.tool_error_streak = match result {
                             ContentBlock::ToolResult {
@@ -1259,6 +1299,7 @@ pub(super) fn run_rounds<'a>(
 
                 if let Some(escalation) = &state.escalation
                     && !conversation.escalated
+                    && !skips
                     && state.lineage.root_session_id == state.session_id
                     && escalation.trigger.due(
                         conversation.tool_error_streak,
@@ -1494,11 +1535,14 @@ pub(super) fn run_rounds<'a>(
                     }
                     message.content.push(ContentBlock::text(notice));
                 }
-                conversation.compacted.extend(
-                    std::mem::take(&mut pending)
-                        .into_iter()
-                        .filter(|message| !summary_message(message)),
-                );
+                let superseded = std::mem::take(&mut pending);
+                if state.archives_compacted() {
+                    conversation.compacted.extend(
+                        superseded
+                            .into_iter()
+                            .filter(|message| !summary_message(message)),
+                    );
+                }
                 pending.extend(brief.into_iter().map(HistoryMessage::from));
                 pending.extend(state.tool_changes(&pending));
                 if cursor.tool_search {
@@ -1509,6 +1553,10 @@ pub(super) fn run_rounds<'a>(
                 }
                 state.load_all(&[&pending]).await?;
                 conversation.messages = pending.clone();
+                if !state.archives_compacted() {
+                    conversation.admitted_tool_ids =
+                        conversation.admitted_tool_ids.listed(&conversation.messages);
+                }
                 conversation.summary.clear();
                 conversation.previous_message_id = None;
                 previous_message_id = None;

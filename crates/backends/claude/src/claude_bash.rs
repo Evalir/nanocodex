@@ -564,6 +564,21 @@ struct Subagents {
     close: Arc<dyn Tool>,
 }
 impl Jobs {
+    fn running(&self, from: Phase) -> Vec<RunningTask> {
+        self.entries.read(|entries| {
+            entries
+                .jobs
+                .values()
+                .filter(|job| job.status() == "running" && job.phase.get() >= from)
+                .map(|job| RunningTask {
+                    id: job.id.clone(),
+                    label: job.label.clone(),
+                    silent_for: job.activity.silent_for(),
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn with_subagents(tools: &[Arc<dyn Tool>]) -> Self {
         let named = |name: &str| {
             tools
@@ -1202,18 +1217,11 @@ impl Tool for BashTool {
         .with_output_schema(super::claude_output::schema("Bash"))
     }
     fn running_tasks(&self) -> Vec<RunningTask> {
-        self.jobs.entries.read(|entries| {
-            entries
-                .jobs
-                .values()
-                .filter(|job| job.status() == "running")
-                .map(|job| RunningTask {
-                    id: job.id.clone(),
-                    label: job.label.clone(),
-                    silent_for: job.activity.silent_for(),
-                })
-                .collect()
-        })
+        self.jobs.running(Phase::Foreground)
+    }
+
+    fn background_tasks(&self) -> Vec<RunningTask> {
+        self.jobs.running(Phase::Background)
     }
     fn execute<'life0, 'life1, 'async_trait>(
         &'life0 self,

@@ -35,7 +35,10 @@ const STEER_INDEX_FIRST_RELEASE: &str = "build-4de86a6";
 
 const DEFAULT_STATE_FORMAT: u8 = INDEX_STATE_FORMAT;
 
-const STATE_RELEASES: [(u8, Option<&str>); 5] = [
+const STATE_RELEASES: [(u8, Option<&str>); 8] = [
+    (STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (INLINE_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
+    (HEAD_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
     (RECEIPT_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
     (STEER_STATE_FORMAT, Some(STEER_FIRST_RELEASE)),
     (INDEX_STATE_FORMAT, Some(INDEX_FIRST_RELEASE)),
@@ -2790,7 +2793,45 @@ impl JournalState {
                 }
             }
         }
+        self.release_merged();
         Ok(())
+    }
+
+    fn release_merged(&mut self) {
+        let Layout::Paged(paged) = &mut self.layout else {
+            return;
+        };
+        if matches!(paged.spine, Spine::Unread(_))
+            || crate::sim::mutated(crate::sim::Mutation::MergedResident)
+        {
+            return;
+        }
+        let leaves = self.sealed.levels.first().map_or(&[][..], Vec::as_slice);
+        let mut held = BTreeSet::new();
+        let mut known = nanocode_sync::OrdMap::new();
+        for leaf in leaves {
+            if let Some(entry) = paged.known.get(leaf.key()) {
+                if let Known::Read(_, ids) = entry {
+                    held.extend(ids.iter().map(String::as_str));
+                }
+                known.insert(leaf.key().to_owned(), entry.clone());
+            }
+        }
+        if known.len() == paged.known.len() && held.len() == self.archive.operations.len() {
+            return;
+        }
+        let operations: nanocode_sync::OrdMap<String, OperationState> = held
+            .into_iter()
+            .filter_map(|id| Some((id.to_owned(), self.archive.operations.get(id)?.clone())))
+            .collect();
+        let first = operations
+            .iter()
+            .min_by_key(|(_, operation)| operation.accepted_order)
+            .map(|(operation_id, operation)| (operation.accepted_order, operation_id.clone()));
+        paged.known = known;
+        self.resident = operations.len() as u64;
+        self.unloaded = self.sealed.count - self.resident;
+        self.archive = Arc::new(Archive { operations, first });
     }
 
     fn push_receipt_page(&mut self, page: EncodedPayload) -> Result<()> {
@@ -3089,6 +3130,7 @@ impl JournalState {
             || checkpoint.format == INLINE_STATE_FORMAT
             || checkpoint.format == HEAD_STATE_FORMAT
             || checkpoint.format == RECEIPT_STATE_FORMAT
+                && !crate::sim::mutated(crate::sim::Mutation::StateFormatForgotten)
             || checkpoint.format == STEER_STATE_FORMAT
             || checkpoint.format == INDEX_STATE_FORMAT
             || checkpoint.format == STEER_INDEX_STATE_FORMAT

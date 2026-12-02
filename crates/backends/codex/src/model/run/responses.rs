@@ -75,6 +75,7 @@ impl ModelRun {
     pub(super) async fn perform_model_call(
         &mut self,
         call_index: u32,
+        workspace: &str,
         conversation: &ConversationState,
         factory: &ResponsesAttemptFactory,
         admitted: Option<crate::agent::ExecutionStep<RecordedModelResult>>,
@@ -85,12 +86,7 @@ impl ModelRun {
         let reasoning_mode = self.config.reasoning_mode;
         let service_tier = self.service_tier;
         let request_history = conversation.managed.generation_request();
-        let sent = evict_images(&request_history, model);
-        let sent = if self.config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
-            omit_reasoning(&sent)
-        } else {
-            sent
-        };
+        let sent = sent_history(&request_history, model, &self.config);
         let previous_response_id = sent.previous_response_id();
         let started_at = Instant::now();
         self.stats.model_calls += 1;
@@ -136,7 +132,7 @@ impl ModelRun {
             model,
             tool_output_tokens(model, self.config.custom_tool_output_tokens),
         );
-        if let Some(facts) = facts {
+        if let Some(facts) = facts.filter(|facts| !facts.replays()) {
             let mut template = serde_json::Map::new();
             template.insert("model".into(), Value::from(model.as_str()));
             template.insert("service_tier".into(), Value::from(service_tier.as_str()));
@@ -147,6 +143,46 @@ impl ModelRun {
                     tool_output_tokens: history_tokens,
                     prefix: factory.profile().shared_prefix(),
                     sent: sent.full().clone(),
+                    turn: execution_steps
+                        .as_ref()
+                        .map(|steps| steps.operation_id().to_owned())
+                        .unwrap_or_default(),
+                    render: facts
+                        .keeps_only_facts()
+                        .then(|| {
+                            RenderTemplate::resolve(
+                                &self.config,
+                                model,
+                                effort,
+                                service_tier,
+                                factory.profile(),
+                            )
+                            .map(|template| (template, factory.profile().logical_turn()))
+                        })
+                        .transpose()
+                        .map_err(|error| {
+                            NanocodeError::InvalidExecutionPolicy(format!(
+                                "a Codex render template does not encode: {error}"
+                            ))
+                        })?,
+                    context: facts.keeps_only_facts().then(|| {
+                        (
+                            workspace.to_owned(),
+                            (*conversation.canonical_context).clone(),
+                        )
+                    }),
+                    settings: self.defaults.filter(|_| facts.keeps_only_facts()),
+                    continued: (facts.keeps_only_facts() && self.config.store_responses).then(|| {
+                        sent.previous_response_id().map(|id| {
+                            (
+                                id.to_owned(),
+                                sent.incremental_start() + factory.profile().shared_prefix().len(),
+                            )
+                        })
+                    }),
+                    reasoning: facts
+                        .keeps_only_facts()
+                        .then(|| conversation.reasoning.clone()),
                 },
             )
             .await?;
@@ -178,7 +214,9 @@ impl ModelRun {
         let replayed = recovered.is_some();
         let mut images_omitted = false;
         let (recorded_result, transport_continuation_valid) = if let Some(output) = recovered {
-            (output, false)
+            let continues = self.config.store_responses
+                && facts.is_some_and(crate::durability::CodexFacts::keeps_only_facts);
+            (output, continues)
         } else {
             let mut current = sent.clone();
             let request = build(&inline_images(&self.images, current.clone()).await?)
@@ -694,6 +732,19 @@ pub(super) fn record_model_response(span: &nanocode_trace::Span, response: &Turn
         "stream.inter_delta_stall_100ms.count",
         response.pipeline_stats.inter_delta_stall_100ms_count,
     );
+}
+
+pub(super) fn sent_history(
+    history: &RequestHistory,
+    model: Model,
+    config: &ModelConfig,
+) -> RequestHistory {
+    let sent = evict_images(history, model);
+    if config.omit_custom_model_reasoning && matches!(model, Model::Custom(_)) {
+        omit_reasoning(&sent)
+    } else {
+        sent
+    }
 }
 
 fn omit_reasoning(history: &RequestHistory) -> RequestHistory {

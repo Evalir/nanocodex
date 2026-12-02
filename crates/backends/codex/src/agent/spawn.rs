@@ -165,7 +165,8 @@ pub(super) fn spawn_agent_driver(
             conversation_id: Arc::clone(&spawner.lineage_id),
         }),
     )
-    .with_root_session_id(origin.lineage.root_session_id.as_str());
+    .with_root_session_id(origin.lineage.root_session_id.as_str())
+    .with_origin(origin.lineage.origin);
     if let Some(factory) = &spawner.spawn_factory {
         child_handle = child_handle.with_spawn_factory(factory.clone());
     }
@@ -236,6 +237,7 @@ pub(super) fn spawn_agent_driver(
         spawner.config.reasoning_mode,
     ));
     let (initial_persisted, initial_ready) = oneshot::channel();
+    let ending_turn = Arc::new(nanocode_sync::Atom::new(None));
     let agent = runtime.bind(LocalLifecycle {
         child_handle,
         commands,
@@ -244,6 +246,7 @@ pub(super) fn spawn_agent_driver(
         checkpoints: Arc::clone(&checkpoints),
         initial_ready: Arc::new(nanocode_sync::Slot::new(Some(initial_ready))),
         images: spawner.images.clone(),
+        ending_turn: Arc::clone(&ending_turn),
     });
 
     tools.start_providers();
@@ -260,6 +263,7 @@ pub(super) fn spawn_agent_driver(
         checkpoints,
         execution: execution.clone(),
         initial_persisted: Some(initial_persisted),
+        ending_turn,
     });
     let driver_task = async move {
         let outcome = driver.run().await;

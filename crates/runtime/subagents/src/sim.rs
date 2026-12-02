@@ -23,10 +23,22 @@ pub enum Mutation {
     RemoteConversationClaimed,
     ReadyStopsRoot,
     KeptRedelivered,
+    SubmitKeepsTurn,
+    FactsJournaled,
+    RemoteResumeMessaged,
+    FactsMessageUnkeyed,
+    FactsSpawnUnprobed,
+    FactsTreeFromResults,
+    FactsTurnUnlogged,
+    FactsChildUnkeyed,
+    FactsReopenRestarts,
+    FactsReopenForgetsSends,
+    FactsProbeSkipped,
+    FactsSettledUnsubmitted,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 32] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -47,6 +59,18 @@ impl Mutation {
         Self::RemoteConversationClaimed,
         Self::ReadyStopsRoot,
         Self::KeptRedelivered,
+        Self::SubmitKeepsTurn,
+        Self::FactsJournaled,
+        Self::RemoteResumeMessaged,
+        Self::FactsMessageUnkeyed,
+        Self::FactsSpawnUnprobed,
+        Self::FactsTreeFromResults,
+        Self::FactsTurnUnlogged,
+        Self::FactsChildUnkeyed,
+        Self::FactsReopenRestarts,
+        Self::FactsReopenForgetsSends,
+        Self::FactsProbeSkipped,
+        Self::FactsSettledUnsubmitted,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -71,6 +95,18 @@ impl Mutation {
             Self::RemoteConversationClaimed => "subagents_remote_conversation_claimed",
             Self::ReadyStopsRoot => "subagents_ready_stops_root",
             Self::KeptRedelivered => "subagents_kept_redelivered",
+            Self::SubmitKeepsTurn => "subagents_submit_keeps_turn",
+            Self::FactsJournaled => "subagents_facts_journaled",
+            Self::RemoteResumeMessaged => "subagents_remote_resume_messaged",
+            Self::FactsMessageUnkeyed => "subagents_facts_message_unkeyed",
+            Self::FactsSpawnUnprobed => "subagents_facts_spawn_unprobed",
+            Self::FactsTreeFromResults => "subagents_facts_tree_from_results",
+            Self::FactsTurnUnlogged => "subagents_facts_turn_unlogged",
+            Self::FactsChildUnkeyed => "subagents_facts_child_unkeyed",
+            Self::FactsReopenRestarts => "subagents_facts_reopen_restarts",
+            Self::FactsReopenForgetsSends => "subagents_facts_reopen_forgets_sends",
+            Self::FactsProbeSkipped => "subagents_facts_probe_skipped",
+            Self::FactsSettledUnsubmitted => "subagents_facts_settled_unsubmitted",
         }
     }
 }

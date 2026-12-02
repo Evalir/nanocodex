@@ -32,6 +32,7 @@ pub struct EmbeddedToolRuntime {
     effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     brief: Arc<[String]>,
     full: Option<Arc<[String]>>,
+    also_direct: Arc<[String]>,
     layout: crate::code_mode_description::ExecLayout,
     cell_yield: Option<Duration>,
     exec_yield: Option<Duration>,
@@ -83,6 +84,7 @@ impl EmbeddedToolRuntime {
             effect_gate: None,
             brief: Arc::from([]),
             full: None,
+            also_direct: Arc::from([]),
             layout: crate::code_mode_description::ExecLayout::default(),
             cell_yield: None,
             exec_yield: None,
@@ -124,6 +126,7 @@ impl EmbeddedToolRuntime {
         self.effect_gate = tools.effect_gate();
         self.brief = Arc::clone(&tools.brief_code_tools);
         self.full.clone_from(&tools.full_code_tools);
+        self.also_direct = Arc::clone(&tools.direct_code_tools);
         self.layout.clone_from(&tools.code_tools_layout);
         self.cell_yield = tools.cell_yield;
         self.exec_yield = tools.exec_yield();
@@ -287,6 +290,18 @@ impl EmbeddedToolRuntime {
                             .iter()
                             .any(|policy| policy.direct_host_tool(definition.name())))
             });
+        if mode != EmbeddedToolMode::CodeOnly {
+            direct_definitions.extend(
+                code_mode_definitions
+                    .iter()
+                    .filter(|definition| {
+                        self.also_direct
+                            .iter()
+                            .any(|name| name == definition.name())
+                    })
+                    .cloned(),
+            );
+        }
         direct_definitions = direct_definitions
             .into_iter()
             .map(crate::code_mode_description::augment_definition_for_code_mode)

@@ -134,6 +134,17 @@ impl ModelRun {
         session
             .conversation
             .install_pre_turn_compaction(item, session.factory.profile().prefix());
+        super::facts::fact_compaction(
+            self.execution_steps.as_ref(),
+            logical_turn,
+            self.defaults,
+            &sent_history(
+                &session.conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
+        )
+        .await?;
         session.conversation.commit_tail();
         session.context.require_full_reinjection();
         session.preserve_inherited_delta = false;
@@ -526,6 +537,7 @@ impl ModelRun {
             if session
                 .context
                 .observe_host_instructions(&host_instructions)
+                && !host_instructions.is_empty()
             {
                 session
                     .conversation
@@ -913,6 +925,7 @@ impl ModelRun {
             mut preempt,
             instant_tool_steering,
             model_call_index,
+            ending,
         } = steering;
 
         let next_call = self.stats.model_calls + 1;
@@ -979,6 +992,7 @@ impl ModelRun {
             } = self
                 .perform_model_call(
                     call_index,
+                    &session.workspace,
                     &session.conversation,
                     &session.factory,
                     admitted,
@@ -1181,6 +1195,9 @@ impl ModelRun {
                 .then(|| session.exec_history());
             {
                 let tool_control = session.tools.control();
+                if !crate::sim::mutated(crate::sim::Mutation::SamplingSteerPreemptsCell) {
+                    preempt.mark_unchanged();
+                }
                 let tools = self.execute_model_tools(
                     &session.tools,
                     &mut session.conversation,
@@ -1199,7 +1216,7 @@ impl ModelRun {
                             let pending = steers.any(|steer| {
                                 steer.delivery.get() == crate::agent::execution::SteerDelivery::Pending
                             });
-                            if pending {
+                            if pending && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits) {
                                 tool_control.preempt_turn().await;
                             }
                         }
@@ -1207,6 +1224,19 @@ impl ModelRun {
                 }
             }
             self.prompt_cache.publish_live(None);
+            if ending.requested()
+                && pending_steers.is_empty()
+                && !steers.any(|steer| {
+                    steer.delivery.get() != crate::agent::execution::SteerDelivery::Withdrawn
+                })
+            {
+                nanocode_trace::info!(
+                    target: "nanocode",
+                    model_call_index = call_index,
+                    "turn ended after its tool batch at its owner's request"
+                );
+                return Ok(String::new());
+            }
             if let Some(notice) = self
                 .deadline
                 .as_ref()

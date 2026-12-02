@@ -65,6 +65,7 @@ pub enum Mutation {
     InteriorUnshared,
     RetiredRunsUnmerged,
     RetiredMergeDrops,
+    RunKeepsTurns,
     GroupsUnpaged,
     GroupLeavesUnread,
     RangesChunked,
@@ -79,6 +80,7 @@ pub enum Mutation {
     HostUntyped,
     UnwrittenLayoutAccepted,
     BlobsUnpaged,
+    ColdArchiveIndexed,
     RespondedUnsnapshotted,
     SealUnverified,
     PartsSnapshotted,
@@ -102,12 +104,18 @@ pub enum Mutation {
     AheadOrphaned,
     SplitReadsBoundWhole,
     LoadReadsDropped,
+    BatchReadsDropped,
+    TurnReadsDropped,
     BlobsRescanned,
     CacheRescanned,
     FactRowsIgnored,
     FactRowsUnlisted,
     ReleasedBlobsEmpty,
     LinkerFlushesLines,
+    ShelvedKeysWhole,
+    UnindexedInteriorsUnloaded,
+    EstimatePerCommitPages,
+    DeclineKeepsCommitSize,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +141,7 @@ thread_local! {
     static REFERRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FACT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INTERIOR_PAGES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FACT_ROWS_WRITTEN: std::cell::RefCell<WrittenRows> = const { std::cell::RefCell::new(BTreeMap::new()) };
     static FACT_ROWS_STRAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FACT_ROWS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -148,6 +157,7 @@ thread_local! {
     static CACHES_RESCANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FACTS_PLAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TAIL_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ARCHIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ACCUMULATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LINKED_DECODES: std::cell::RefCell<BTreeMap<u64, u64>> = const { std::cell::RefCell::new(BTreeMap::new()) };
@@ -304,6 +314,21 @@ pub(crate) fn archived(suffix_bytes: usize, bound_bytes: usize) {
 #[must_use]
 pub fn archived_past() -> (u64, u64) {
     (ARCHIVES.replace(0), ARCHIVED_PAST.replace(0))
+}
+
+pub(crate) fn snapshot_ended(tail: usize, due: usize) {
+    let past = tail.saturating_sub(due) as u64;
+    assert!(due > 0, "a snapshot falls due past an empty tail");
+    TAIL_PAST.set(TAIL_PAST.get().max(past));
+    assert!(
+        TAIL_PAST.get() >= past,
+        "the longest tail past its due point holds this one"
+    );
+}
+
+#[must_use]
+pub fn tail_past() -> u64 {
+    TAIL_PAST.replace(0)
 }
 
 #[must_use]
@@ -547,6 +572,18 @@ pub fn release_index_runs(released: bool) {
         released,
         "a seed's thread holds the index runs it released"
     );
+}
+
+pub fn split_interiors(pages: Option<usize>) {
+    assert!(
+        pages != Some(0),
+        "an index interior lists at least one page"
+    );
+    INTERIOR_PAGES.set(pages);
+}
+
+pub(crate) fn interior_pages() -> Option<usize> {
+    INTERIOR_PAGES.get()
 }
 
 pub(crate) fn released(layout: crate::Layout) -> bool {

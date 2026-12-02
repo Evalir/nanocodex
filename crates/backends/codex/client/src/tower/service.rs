@@ -824,14 +824,16 @@ impl ResponsesService {
             ));
         }
         let encoded = match request.kind {
-            ResponsesAttemptKind::Warmup => encode(&ResponseCreate::warmup(
+            ResponsesAttemptKind::Warmup => ResponseCreate::warmup(
                 &self.config,
                 request.model(),
                 request.thinking(),
                 request.service_tier(),
                 &request.profile,
                 turn_state,
-            )),
+            )
+            .map_err(ResponsesError::EncodeRequest)
+            .and_then(|create| encode(&create)),
             ResponsesAttemptKind::Connect => {
                 return Err(ResponsesServiceError::invalid_attempt_state(
                     "a connect attempt does not encode a request",
@@ -846,18 +848,21 @@ impl ResponsesService {
                     request.thinking(),
                     request.service_tier(),
                 );
-                let create = ResponseCreate::generation_with_policy(
+                ResponseCreate::render(
                     &self.config,
                     if hedge { policy.hedged() } else { policy },
-                    request.input(),
-                    request.previous_response_id(),
+                    request.canonical_input(),
+                    request.continuation(),
                     &request.profile,
                     turn_state,
-                );
-                encode(&if request.is_local_compaction() {
-                    create.without_tools()
-                } else {
-                    create
+                )
+                .map_err(ResponsesError::EncodeRequest)
+                .and_then(|create| {
+                    encode(&if request.is_local_compaction() {
+                        create.without_tools()
+                    } else {
+                        create
+                    })
                 })
             }
         };

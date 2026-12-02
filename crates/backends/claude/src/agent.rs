@@ -59,6 +59,9 @@ use nanocode_sync::{Notify, oneshot, watch};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use nanocode_trace::Instrument as _;
 use owner::{Desk, Owner};
+pub use request::RenderPolicy;
+pub use request::ThinkingRetention;
+pub(crate) use request::rendered_body;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -71,7 +74,7 @@ use std::{
     time::Duration,
 };
 
-fn estimate_text_tokens(text: &str) -> u64 {
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     (text.encode_utf16().count() as u64).div_ceil(4)
 }
 
@@ -266,6 +269,7 @@ pub(crate) type AgentFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 type ToolResultFuture = AgentFuture<'static, std::result::Result<ClaudeToolReply, String>>;
 type Handler = Arc<dyn Fn(Value, ClaudeToolInvocation) -> ToolResultFuture + Send + Sync>;
 type ToolCleanup = Arc<dyn Fn() -> BackendFuture<()> + Send + Sync>;
+type TurnHold = Arc<dyn Fn(watch::Receiver<u64>) -> BackendFuture<()> + Send + Sync>;
 type RoundNotices = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 type CodeQuiet = Arc<dyn Fn() -> bool + Send + Sync>;
 type CodeTurnCleanup = Arc<dyn Fn(ClaudeToolProgress) -> BackendFuture<()> + Send + Sync>;
@@ -285,7 +289,7 @@ pub(crate) const NOT_DISPATCHED: &str =
 
 pub(crate) enum Recovered {
     NotDispatched,
-    Reply(ContentBlock),
+    Reply(ClaudeToolReply),
     Unknown,
 }
 pub(crate) type Steer = Arc<dyn Fn(String) -> BackendFuture<bool> + Send + Sync>;
@@ -386,11 +390,16 @@ pub struct ClaudeTools {
     pub(crate) nested_tools: Option<NestedToolLookup>,
     pub(crate) recovery: Option<ToolRecovery>,
     pub(crate) abandon: Option<ToolAbandon>,
-    pub(crate) shared_catalog: Option<(nanocode_tool_host::Tools, std::path::PathBuf, AgentHandle)>,
+    pub(crate) shared_catalog: Option<(
+        nanocode_tool_host::Tools,
+        std::path::PathBuf,
+        AgentHandle,
+        crate::claude_tools::InstallMode,
+    )>,
     pub(crate) shared_tool_names: HashSet<String>,
     pub(crate) shared_shutdown: Option<ToolCleanup>,
     pub(crate) agent_bound: Vec<AgentBound>,
-    pub(crate) turn_hold: Vec<ToolCleanup>,
+    pub(crate) turn_hold: Vec<TurnHold>,
     pub(crate) round_notices: Vec<RoundNotices>,
     pub(crate) working_directory: Option<Arc<Atom<std::path::PathBuf>>>,
 }
@@ -405,9 +414,9 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
         mut self,
         tools: impl IntoIterator<Item = Arc<dyn nanocode_tools::Tool>>,
     ) -> Result<Self> {
-        if let Some((catalog, workspace, handle)) = self.shared_catalog.take() {
+        if let Some((catalog, workspace, handle, mode)) = self.shared_catalog.take() {
             let catalog = catalog.add_shared_tools(tools)?;
-            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, false)?;
+            let replacement = crate::claude_tools::install(&catalog, workspace, &handle, mode)?;
             let names = replacement
                 .tools
                 .iter()
@@ -502,10 +511,11 @@ impl ClaudeTools {
 
     pub(crate) fn turn_hold<F, Fut>(mut self, hold: F) -> Self
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
+        F: Fn(watch::Receiver<u64>) -> Fut + Send + Sync + 'static,
         Fut: crate::ToolFuture<Output = ()> + 'static,
     {
-        self.turn_hold.push(Arc::new(move || Box::pin(hold())));
+        self.turn_hold
+            .push(Arc::new(move |steered| Box::pin(hold(steered))));
         self
     }
 
@@ -882,6 +892,7 @@ pub struct ClaudeBuilder {
     automatic_cache: bool,
     cache_one_hour: bool,
     keep_thinking: bool,
+    thinking_retention: ThinkingRetention,
     fast_mode: bool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -993,6 +1004,7 @@ impl ClaudeBuilder {
             automatic_cache: true,
             cache_one_hour: false,
             keep_thinking: true,
+            thinking_retention: ThinkingRetention::Session,
             fast_mode: false,
             message_diagnostics: false,
             tool_input_deltas: false,
@@ -1353,6 +1365,11 @@ impl ClaudeBuilder {
 
     pub const fn message_threads(mut self, enabled: bool) -> Self {
         self.message_threads = enabled;
+        self
+    }
+
+    pub const fn thinking_retention(mut self, retention: ThinkingRetention) -> Self {
+        self.thinking_retention = retention;
         self
     }
 
@@ -2802,6 +2819,10 @@ fn stopped_background_notices(
     messages: &[HistoryMessage],
     queued: &[(String, String)],
 ) -> Vec<(String, String)> {
+    stopped_in_texts(session_id, &background_texts(session_id, messages), queued)
+}
+
+fn background_texts(session_id: &str, messages: &[HistoryMessage]) -> Vec<String> {
     let local = format!("{session_id}-bash-");
     // Every ID this looks for, and every marker that settles one, holds
     // `local`. When `local` is only characters JSON never escapes, a block's
@@ -2824,8 +2845,21 @@ fn stopped_background_notices(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
+    assert!(
+        !plain || texts.iter().all(|text| text.contains(&local)),
+        "a plain session's background texts hold its command prefix"
+    );
+    texts
+}
+
+fn stopped_in_texts(
+    session_id: &str,
+    texts: &[String],
+    queued: &[(String, String)],
+) -> Vec<(String, String)> {
+    let local = format!("{session_id}-bash-");
     let mut started = Vec::new();
-    for text in &texts {
+    for text in texts {
         for marker in BACKGROUND_STARTED {
             for (at, _) in text.match_indices(marker) {
                 let rest = &text[at + marker.len()..];
@@ -2960,7 +2994,7 @@ fn tools_used(messages: &[HistoryMessage]) -> String {
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum EffortPin {
+pub(crate) enum EffortPin {
     #[default]
     Unpinned,
     Pinned(Option<crate::Effort>),
@@ -2972,9 +3006,9 @@ impl EffortPin {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FallbackLatch {
+pub(crate) enum FallbackLatch {
     Latched(String),
     #[default]
     Main,
@@ -2986,7 +3020,7 @@ enum FallbackLatch {
 }
 
 impl FallbackLatch {
-    const fn is_main(&self) -> bool {
+    pub(crate) const fn is_main(&self) -> bool {
         matches!(self, Self::Main)
     }
 
@@ -3044,6 +3078,7 @@ pub(crate) struct ContinuationPages {
     pub(crate) code_call_pages: Option<CodeCallPages>,
     pub(crate) compacted: Option<Vec<nanocode_durability::EncodedPayload>>,
     pub(crate) compacted_pages: Option<nanocode_durability::Sequence>,
+    pub(crate) admits: Option<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -3092,6 +3127,10 @@ struct Conversation {
     tool_error_streak: u32,
     #[serde(skip)]
     deferred: Option<durable::Deferred>,
+    #[serde(skip)]
+    unresolved: Option<Box<crate::MessageResponse>>,
+    #[serde(skip)]
+    summary_refused: bool,
 }
 impl Conversation {
     const CODE_CALL_ROUNDS: usize = 256;
@@ -3667,7 +3706,7 @@ struct State {
     code_turn_preempt: Vec<ToolCleanup>,
     code_turn_settle: Vec<ToolCleanup>,
     code_quiet: Vec<CodeQuiet>,
-    turn_hold: Vec<ToolCleanup>,
+    turn_hold: Vec<TurnHold>,
     round_notices: Vec<RoundNotices>,
     deadline: Option<crate::deadline::Reminders>,
     headless: bool,
@@ -3714,6 +3753,7 @@ struct State {
     parking: parked::Parking,
     thinking_mode: AtomicThinkingMode,
     keep_thinking: bool,
+    thinking_retention: ThinkingRetention,
     fast_mode: AtomicBool,
     message_diagnostics: bool,
     tool_input_deltas: bool,
@@ -3758,6 +3798,8 @@ struct State {
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
     paging: Slot<durable::Paging>,
+    held: Slot<durable::Cursor>,
+    held_response: Slot<durable::HeldResponse>,
     memory_budget: Option<nanocode_sync::Budget>,
 
     round_boundary: Atom<Arc<Snapshot>>,
@@ -4956,6 +4998,28 @@ impl State {
         )
     }
 
+    async fn facts_child(
+        &self,
+        recipe: ClaudeBuilder,
+        child_id: &str,
+    ) -> Result<std::result::Result<ClaudeBuilder, ClaudeBuilder>> {
+        let Some(store) = self
+            .policy
+            .as_ref()
+            .and_then(|parent| parent.facts_store())
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsChildInMemory))
+        else {
+            return Ok(Err(recipe));
+        };
+        let session =
+            nanocode_durability::DurableSession::open_shared(store, child_id.to_owned(), None)
+                .await
+                .map_err(nanocode_durability::agent_error)?;
+        nanocode_durability::DurableAgentExt::durability(recipe, session)
+            .await
+            .map(Ok)
+    }
+
     fn durable_child(
         &self,
         recipe: &mut ClaudeBuilder,
@@ -5331,10 +5395,16 @@ impl State {
         );
     }
     fn publish<T: Serialize>(events: &AgentEventPublisher, kind: AgentEventKind, payload: &T) {
-        let Ok(payload) = serde_json::value::to_raw_value(payload) else {
+        let payload = if crate::sim::mutated(crate::sim::Mutation::EventPayloadCopied) {
+            serde_json::value::to_raw_value(payload)
+                .map(|raw| Arc::<serde_json::value::RawValue>::from(raw).into())
+        } else {
+            nanocode_agent_core::events::EventPayload::encode(payload)
+        };
+        let Ok(payload) = payload else {
             return;
         };
-        let _ = events.publish_next(kind, Arc::from(payload));
+        let _ = events.publish_next(kind, payload);
     }
     fn model(&self) -> String {
         self.model.clone()
@@ -5628,26 +5698,19 @@ impl State {
         }
         Ok((sent, floors))
     }
-    fn cleared(
-        &self,
-        mut messages: Vec<HistoryMessage>,
-    ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
-        let mut floors = [None; 2];
-        if self.message_thread.is_none() {
-            let boundaries = clearing::clear_tool_results(&mut messages, self.tool_result_clearing);
-            if self.clearing_cache_floors {
-                floors = boundaries;
-            }
+    fn cleared(&self, messages: Vec<HistoryMessage>) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
+        self.render_policy().cleared(messages)
+    }
+    fn render_policy(&self) -> request::RenderPolicy {
+        request::RenderPolicy {
+            model: self.model(),
+            context_window_tokens: self.context_window_tokens,
+            clears: self.message_thread.is_none(),
+            clearing: self.tool_result_clearing,
+            clearing_cache_floors: self.clearing_cache_floors,
+            omit_custom_model_thinking: self.omit_custom_model_thinking,
+            thinking: self.thinking_retention,
         }
-        if self.omit_custom_model_thinking
-            && self
-                .model()
-                .parse::<nanocode_agent_core::ClaudeModel>()
-                .is_err()
-        {
-            history::strip_thinking(&mut messages);
-        }
-        (messages, floors)
     }
     fn request_template(&self, speed: Option<crate::Speed>, pin: EffortPin) -> MessagesRequest {
         let effort_updates = self.effort_updates_active();
@@ -5675,7 +5738,9 @@ impl State {
             speed,
             tool_choice: None,
             thinking,
-            context_management: (self.keep_thinking && thinks)
+            context_management: (self.keep_thinking
+                && self.thinking_retention == ThinkingRetention::Session
+                && thinks)
                 .then(|| json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]})),
             compaction: None,
             diagnostics: self
@@ -6306,15 +6371,33 @@ impl State {
     }
 
     async fn hold_turn(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
-        let holds = self.turn_hold.iter().map(|hold| hold()).collect::<Vec<_>>();
         let key = *key;
         let waiting = || {
             self.steering
                 .call(move |turns| turns.get(&key).is_some_and(|turn| turn.pending.is_empty()))
         };
-        if holds.is_empty() || !waiting().await? {
+        if self.turn_hold.is_empty()
+            && !crate::sim::mutated(crate::sim::Mutation::HoldSubscribesFirst)
+        {
             return Ok(!waiting().await?);
         }
+        let steered = self
+            .steering
+            .call(move |turns| {
+                turns
+                    .get(&key)
+                    .filter(|turn| turn.pending.is_empty())
+                    .map(|turn| turn.preempt.subscribe())
+            })
+            .await?;
+        let Some(steered) = steered.filter(|_| !self.turn_hold.is_empty()) else {
+            return Ok(!waiting().await?);
+        };
+        let holds = self
+            .turn_hold
+            .iter()
+            .map(|hold| hold(steered.clone()))
+            .collect::<Vec<_>>();
         let left = self.deadline.as_ref().map(crate::deadline::Reminders::left);
         for hold in holds {
             let expired = async {
@@ -6496,8 +6579,6 @@ impl State {
         &self,
         id: &str,
         name: &str,
-        input: &Value,
-        handler: &Handler,
         events: &AgentEventPublisher,
         control: (&Cursor, &Cancellation),
     ) -> Result<Recovered> {
@@ -6511,17 +6592,7 @@ impl State {
             () = cancel.cancelled() => return Ok(Recovered::Unknown),
         };
         match reply {
-            Ok(reply) => self
-                .call_tool(
-                    id,
-                    name,
-                    input,
-                    handler,
-                    events,
-                    (cursor, cancel, Some(reply)),
-                )
-                .await
-                .map(Recovered::Reply),
+            Ok(reply) => Ok(Recovered::Reply(reply)),
             Err(message) if message == NOT_DISPATCHED => Ok(Recovered::NotDispatched),
             Err(_) => Ok(Recovered::Unknown),
         }
@@ -6531,7 +6602,7 @@ impl State {
         &self,
         id: &str,
         name: &str,
-        input: &Value,
+        input: Value,
         handler: &Handler,
         events: &AgentEventPublisher,
         control: (&Cursor, &Cancellation, Option<ClaudeToolReply>),

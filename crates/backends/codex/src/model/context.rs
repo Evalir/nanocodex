@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use crate::client::responses::{ContentItem, MessageRole, ResponseItem};
+use crate::client::{
+    __private::{ManagedSessionState, ModelConfig},
+    Model,
+    responses::{ContentItem, MessageRole, ResponseItem},
+};
 
 use crate::agent::ExecutionEnvironment;
 pub(crate) use crate::session::{
@@ -10,7 +14,16 @@ pub(crate) use crate::session::{
 const REPLACEMENT_NOTICE: &str =
     "These AGENTS.md instructions replace all previously provided AGENTS.md instructions.";
 const REMOVAL_NOTICE: &str = "The previously provided AGENTS.md instructions no longer apply.";
-const HOST_INSTRUCTIONS_END: &str = "</runtime_model_identity>";
+pub(super) const HOST_INSTRUCTIONS_ID_PREFIX: &str = "msg_host_";
+
+pub(super) fn permissions_instructions() -> String {
+    let sandbox =
+        include_str!("prompts/danger_full_access.md").replace("{{ network_access }}", "enabled");
+    format!(
+        "<permissions instructions>\n{sandbox}{}</permissions instructions>",
+        include_str!("prompts/never.md"),
+    )
+}
 
 impl ContextBaseline {
     pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
@@ -88,29 +101,46 @@ impl ContextState {
         true
     }
 
-    pub(crate) fn restore_host_instructions<'a>(
+    pub(crate) fn restore_host_instructions(
         &mut self,
-        history: impl Iterator<Item = &'a ResponseItem>,
-        current: &str,
+        managed: &ManagedSessionState,
+        config: &ModelConfig,
     ) {
-        let latest = history
-            .filter_map(|item| match item {
-                ResponseItem::Message {
+        let latest = managed
+            .history()
+            .filter_map(|item| {
+                let ResponseItem::Message {
+                    id,
                     role: MessageRole::Developer,
                     content,
-                    ..
-                } => content.iter().rev().find_map(|content| match content {
-                    ContentItem::InputText { text } if text.contains(HOST_INSTRUCTIONS_END) => {
-                        Some(text)
-                    }
-                    _ => None,
-                }),
-                _ => None,
+                    status: None,
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                } = item
+                else {
+                    return None;
+                };
+                let [ContentItem::InputText { text }] = content.as_slice() else {
+                    return None;
+                };
+                let id = id.as_ref();
+                if id.is_some_and(|id| managed.client_authored().contains(id.as_str())) {
+                    return None;
+                }
+                Some((text.as_ref(), id))
             })
             .last();
-        self.host_instructions = latest
-            .filter(|text| text.ends_with(current))
-            .map(|_| current.to_owned());
+        let current = config.host_instructions();
+        let legacy_identity = config.codesign && !matches!(config.model, Model::Custom(_));
+        let already_visible = latest.is_some_and(|(text, id)| {
+            if id.is_some_and(|id| id.starts_with(HOST_INSTRUCTIONS_ID_PREFIX)) {
+                text == current
+            } else {
+                (legacy_identity && text == current)
+                    || canonical_host_instructions(text) == Some(current.trim_end())
+            }
+        });
+        self.host_instructions = already_visible.then_some(current);
     }
 
     pub(crate) const fn snapshot(&self) -> Option<&ContextSnapshot> {
@@ -123,6 +153,15 @@ impl ContextState {
             .map_or(ContextBaseline::Missing, |snapshot| {
                 ContextBaseline::Known(snapshot.clone())
             })
+    }
+}
+
+fn canonical_host_instructions(text: &str) -> Option<&str> {
+    let tail = text.strip_prefix(&permissions_instructions())?;
+    if tail.is_empty() {
+        Some(tail)
+    } else {
+        tail.strip_prefix("\n\n")
     }
 }
 

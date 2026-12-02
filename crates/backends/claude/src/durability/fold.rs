@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use super::Referenced;
-use crate::{ContentBlock, Message, MessageResponse, MessagesRequest, Role, ToolResultContent};
+use crate::agent::RenderPolicy;
+use crate::{
+    ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role, StopReason,
+    ToolResultContent,
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,13 +26,30 @@ pub enum ClaudeDecision {
         request: MessagesRequest,
         tool_result_tokens: u64,
     },
+    Rendering {
+        request: MessagesRequest,
+        tool_result_tokens: u64,
+        policy: RenderPolicy,
+        wire_profile: FrozenWireProfile,
+    },
     Message(Message),
     Admitted {
         input: u32,
     },
+    Admit {
+        input: u32,
+        before: Vec<ContentBlock>,
+        after: Vec<ContentBlock>,
+    },
     Rendered(ContentBlock),
     Compacting {
         retained: u32,
+    },
+    Compacted {
+        messages: Vec<Message>,
+        container: Option<String>,
+        #[serde(default)]
+        lasting: Box<Lasting>,
     },
     Splice {
         from: u32,
@@ -40,6 +61,14 @@ pub enum ClaudeDecision {
         previous_message_id: Option<String>,
     },
     Indexed,
+
+    Course(ClaudeCourse),
+    Tasks(Value),
+    CodeCalls {
+        total: u64,
+        omitted: u64,
+        rounds: Vec<Value>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -87,18 +116,107 @@ pub struct ClaudeFold {
     nested: BTreeSet<String>,
     abandoned: BTreeSet<String>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<Open>,
+    #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
+    course: ClaudeCourse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tasks: Option<Value>,
+    #[serde(default, skip_serializing_if = "CodeCalls::is_empty")]
+    code_calls: CodeCalls,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continuing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answered: Option<Answered>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rapid: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rounds: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unplaced: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Answered {
+    at: usize,
+    tools: bool,
+    tokens: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    coursed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_details: Option<Value>,
+}
+
+pub(crate) enum SteerReceipt<'a> {
+    Placed(&'a str),
+    Unplaced(&'a str),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Open {
+    turn: String,
+    calls: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    anchor: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Lasting {
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    inputs: VecDeque<Queued>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    nested: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    abandoned: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<Open>,
+    #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
+    course: ClaudeCourse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tasks: Option<Value>,
+    #[serde(default, skip_serializing_if = "CodeCalls::is_empty")]
+    code_calls: CodeCalls,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rapid: u8,
+}
+
+pub(crate) struct Restored {
+    pub(crate) messages: Vec<Message>,
+    pub(crate) round: Vec<(String, Option<ContentBlock>)>,
+    pub(crate) previous_message_id: Option<String>,
+    pub(crate) container: Option<String>,
+    pub(crate) open: Option<(String, u32)>,
+    pub(crate) model: Option<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) tokens: u64,
+    pub(crate) settled: bool,
+    pub(crate) answer: Option<(StopReason, Option<Value>)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Queued {
     turn: String,
     message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Template {
     request: MessagesRequest,
     tool_result_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendering: Option<Rendering>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Rendering {
+    pub(crate) policy: RenderPolicy,
+    pub(crate) wire_profile: FrozenWireProfile,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -108,6 +226,11 @@ enum Phase {
     Ready,
     Compacting {
         retained: u32,
+    },
+    Replacing {
+        messages: Vec<Message>,
+        container: Option<String>,
+        lasting: Box<Lasting>,
     },
     Tools {
         model_out: u64,
@@ -173,6 +296,17 @@ struct IndexedRequest<'a> {
     messages: &'a [Kept],
 }
 
+fn within(queued: &Message, message: &Message) -> Option<std::ops::Range<usize>> {
+    if queued.role != message.role || queued.output_config != message.output_config {
+        return None;
+    }
+    let width = queued.content.len();
+    let spare = message.content.len().checked_sub(width)?;
+    (0..=spare)
+        .map(|at| at..at + width)
+        .find(|within| message.content[within.clone()] == queued.content[..])
+}
+
 fn rejected(seq: u64, reason: impl Into<String>) -> FoldError {
     FoldError::Rejected {
         seq,
@@ -198,10 +332,16 @@ const fn is_thinking(block: &ContentBlock) -> bool {
     )
 }
 
+const SUMMARY_SEPARATOR: &str = "\n\n";
+const SETTLED_ROUND: usize = 2;
+
 fn summarized(summary: &str, messages: Vec<Message>) -> Vec<Message> {
     let mut packed = vec![Message::text(
         Role::User,
-        format!("{}\n\n{summary}", crate::agent::COMPACT_CONTINUED),
+        format!(
+            "{}{SUMMARY_SEPARATOR}{summary}",
+            crate::agent::COMPACT_CONTINUED
+        ),
     )];
     packed.extend(messages.into_iter().filter_map(|mut message| {
         message.content.retain(|block| !is_thinking(block));
@@ -228,6 +368,9 @@ impl DurableFold for ClaudeFold {
                 status: TurnStatus::Finished { .. },
             }) => {
                 self.inputs.retain(|queued| queued.turn != turn);
+                if self.open.as_ref().is_some_and(|open| open.turn == turn) {
+                    self.open = None;
+                }
                 Ok(())
             }
             Fact::Marker(_) => Ok(()),
@@ -235,6 +378,14 @@ impl DurableFold for ClaudeFold {
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
+        if let Some(Template {
+            request,
+            rendering: Some(rendering),
+            ..
+        }) = &self.template
+        {
+            return self.render(request, rendering);
+        }
         let encoded = match &self.template {
             Some(template) => {
                 let mut request = template.request.clone();
@@ -268,6 +419,38 @@ impl DurableFold for ClaudeFold {
 }
 
 impl ClaudeFold {
+    fn render(
+        &self,
+        template: &MessagesRequest,
+        rendering: &Rendering,
+    ) -> Result<Vec<u8>, FoldError> {
+        if self.indexed {
+            return Err(FoldError::Encode(
+                "an indexed Claude fold keeps no messages to render".into(),
+            ));
+        }
+        let mut request = template.clone();
+        request.container.clone_from(&self.container);
+        if request.diagnostics.is_some() {
+            request.diagnostics =
+                Some(serde_json::json!({"previous_message_id": self.previous_message_id}));
+        }
+        let messages = self
+            .messages
+            .iter()
+            .filter_map(Kept::message)
+            .cloned()
+            .collect();
+        crate::agent::rendered_body(
+            &rendering.policy,
+            &rendering.wire_profile,
+            request,
+            messages,
+        )
+        .map(String::into_bytes)
+        .map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
     pub(crate) fn shared_ends(&self, at: usize, live: &[&Message]) -> (usize, usize, usize) {
         assert!(!self.indexed, "an indexed Claude fold holds no messages");
         let folded = self.messages.get(at..).unwrap_or_default();
@@ -338,6 +521,10 @@ impl ClaudeFold {
             .map(|template| (&template.request, template.tool_result_tokens))
     }
 
+    pub(crate) fn rendering(&self) -> Option<&Rendering> {
+        self.template.as_ref()?.rendering.as_ref()
+    }
+
     pub(crate) fn previous_message_id(&self) -> Option<&str> {
         self.previous_message_id.as_deref()
     }
@@ -365,8 +552,200 @@ impl ClaudeFold {
             .find_map(|message| message.content.iter().find(answered))
     }
 
+    pub(crate) fn restored(&self) -> Restored {
+        assert!(!self.indexed, "a facts-only Claude fold keeps its messages");
+        let round = match &self.phase {
+            Phase::Tools { calls, .. } => calls
+                .iter()
+                .map(|call| (call.id.clone(), call.result.clone()))
+                .collect(),
+            Phase::Ready | Phase::Compacting { .. } | Phase::Replacing { .. } => Vec::new(),
+        };
+        Restored {
+            messages: self
+                .messages
+                .iter()
+                .filter_map(Kept::message)
+                .cloned()
+                .collect(),
+            round,
+            previous_message_id: self.previous_message_id.clone(),
+            container: self.container.clone(),
+            open: self
+                .open
+                .as_ref()
+                .map(|open| (open.turn.clone(), open.calls)),
+            model: self
+                .template
+                .as_ref()
+                .map(|template| template.request.model.clone()),
+            summary: self.summary(),
+            tokens: self.answered.as_ref().map_or(0, |answered| answered.tokens),
+            settled: self.settled(),
+            answer: self
+                .final_answer()
+                .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FinalAnswerAsked)),
+        }
+    }
+
+    fn final_answer(&self) -> Option<(StopReason, Option<Value>)> {
+        if !matches!(self.phase, Phase::Ready)
+            || self.open.as_ref().is_none_or(|open| open.calls == 0)
+        {
+            return None;
+        }
+        let answered = self.answered.as_ref().filter(|answered| {
+            !answered.tools && !answered.coursed && self.messages.len() == answered.at + 1
+        })?;
+        Some((answered.stop?, answered.stop_details.clone()))
+    }
+
+    fn settled(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+            && self.answered.as_ref().is_some_and(|answered| {
+                answered.tools
+                    && !answered.coursed
+                    && self.messages.len() == answered.at + SETTLED_ROUND
+            })
+    }
+
+    fn replays(&self) -> bool {
+        self.open.is_some()
+            && (matches!(self.phase, Phase::Tools { .. })
+                || self.settled()
+                || self.final_answer().is_some())
+    }
+
+    fn summary(&self) -> Option<String> {
+        if !self.continuing {
+            return None;
+        }
+        let Some(Kept::Message(Message {
+            role: Role::User,
+            content,
+            output_config: None,
+        })) = self.messages.first()
+        else {
+            return None;
+        };
+        let [ContentBlock::Text { text, .. }] = content.as_slice() else {
+            return None;
+        };
+        text.strip_prefix(crate::agent::COMPACT_CONTINUED)?
+            .strip_prefix(SUMMARY_SEPARATOR)
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn lasting(&self, rapid: u8) -> Lasting {
+        if crate::sim::mutated(crate::sim::Mutation::CompactionForgetsLasting) {
+            return Lasting::default();
+        }
+        Lasting {
+            rapid,
+            inputs: self.inputs.clone(),
+            nested: self.nested.clone(),
+            abandoned: self.abandoned.clone(),
+            open: self.open.clone(),
+            course: self.course.clone(),
+            tasks: self.tasks.clone(),
+            code_calls: self.code_calls.clone(),
+        }
+    }
+
+    fn last(&mut self, lasting: Lasting) {
+        let Lasting {
+            inputs,
+            nested,
+            abandoned,
+            open,
+            course,
+            tasks,
+            code_calls,
+            rapid,
+        } = lasting;
+        self.rapid = rapid;
+        self.rounds = 0;
+        self.inputs = inputs;
+        self.nested = nested;
+        self.abandoned = abandoned;
+        self.open = open;
+        self.course = course;
+        self.tasks = tasks;
+        self.code_calls = code_calls;
+        self.continuing = true;
+        self.answered = None;
+    }
+
+    fn estimate(&self, messages: &[&Message]) -> u64 {
+        self.template.as_ref().map_or(0, |template| {
+            crate::agent::estimate_text_tokens(
+                &serde_json::json!({"system": template.request.system, "tools": template.request.tools, "messages": messages})
+                    .to_string(),
+            )
+        })
+    }
+
+    fn context(&self) -> u64 {
+        match &self.answered {
+            Some(answered) if answered.tools && self.messages.len() > answered.at + 1 => {
+                let last = self.messages.last().and_then(Kept::message);
+                answered.tokens.saturating_add(last.map_or(0, |last| {
+                    serde_json::to_string(last)
+                        .map_or(0, |json| crate::agent::estimate_text_tokens(&json))
+                }))
+            }
+            Some(answered) => answered.tokens,
+            None if self.continuing => self.context_tokens(&self.messages),
+            None => 0,
+        }
+    }
+
+    fn context_tokens(&self, kept: &[Kept]) -> u64 {
+        let messages = kept.iter().filter_map(Kept::message).collect::<Vec<_>>();
+        self.estimate(&messages)
+    }
+
     pub(crate) fn queued(&self) -> impl Iterator<Item = &Message> {
         self.inputs.iter().map(|queued| &queued.message)
+    }
+
+    pub(crate) fn admits(&self, message: &Message) -> Option<(usize, std::ops::Range<usize>)> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .find_map(|(input, queued)| within(&queued.message, message).map(|within| (input, within)))
+    }
+
+    pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
+        if let Some(input) = self.steers.get(message_id) {
+            return Some(SteerReceipt::Placed(input));
+        }
+        self.unplaced
+            .get(message_id)
+            .map(|input| SteerReceipt::Unplaced(input))
+    }
+
+    fn placed(&mut self, queued: &Queued) {
+        if let Some(id) = &queued.steer
+            && let Some(input) = self.unplaced.remove(id)
+        {
+            self.steers.insert(id.clone(), input);
+        }
+    }
+
+    fn place(&mut self, messages: &[Message]) {
+        let (placed, kept) = std::mem::take(&mut self.inputs)
+            .into_iter()
+            .partition::<VecDeque<Queued>, _>(|queued| {
+                queued.steer.is_some()
+                    && messages
+                        .iter()
+                        .any(|message| within(&queued.message, message).is_some())
+            });
+        self.inputs = kept;
+        for queued in &placed {
+            self.placed(queued);
+        }
     }
 
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall<'_>> {
@@ -397,7 +776,7 @@ impl ClaudeFold {
                 .filter(|call| call.result.is_none())
                 .map(|call| call.id.clone())
                 .collect(),
-            Phase::Ready | Phase::Compacting { .. } => Vec::new(),
+            Phase::Ready | Phase::Compacting { .. } | Phase::Replacing { .. } => Vec::new(),
         }
     }
 
@@ -437,18 +816,54 @@ impl ClaudeFold {
             Template {
                 request,
                 tool_result_tokens: crate::agent::TOOL_RESULT_TOKEN_LIMIT,
+                rendering: None,
             }
         });
         Ok(())
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
+        if matches!(input.kind, InputKind::Harness) {
+            let decision: ClaudeDecision = decode(seq, "harness context", input.value)?;
+            if matches!(
+                decision,
+                ClaudeDecision::Template { .. } | ClaudeDecision::Rendering { .. }
+            ) {
+                return Err(rejected(seq, "a Claude template is not harness context"));
+            }
+            if self
+                .open
+                .as_ref()
+                .is_none_or(|open| open.turn != input.turn)
+            {
+                self.open = Some(Open {
+                    turn: input.turn.clone(),
+                    calls: 0,
+                    anchor: self.context(),
+                });
+            }
+            return self.backend(seq, &decision);
+        }
+        let steer = match &input.kind {
+            InputKind::Steer {
+                message_id: Some(message_id),
+            } => {
+                if self.steers.contains_key(message_id) || self.unplaced.contains_key(message_id) {
+                    return Ok(());
+                }
+                self.unplaced
+                    .insert(message_id.clone(), input.value.get().to_owned());
+                Some(message_id.clone())
+            }
+            _ => None,
+        };
         let prompt: Prompt = decode(seq, "prompt", input.value)?;
         let messages =
             crate::prompt::messages(&prompt).map_err(|error| rejected(seq, error.to_string()))?;
         let queued = messages.into_iter().map(|message| Queued {
             turn: input.turn.clone(),
             message,
+            steer: steer.clone(),
         });
         if !matches!(input.kind, InputKind::Edit { .. }) {
             self.inputs.extend(queued);
@@ -489,10 +904,46 @@ impl ClaudeFold {
         self.carried(&response.id, response.container.as_ref());
         match std::mem::take(&mut self.phase) {
             Phase::Ready => {
+                self.continuing = false;
+                self.rounds = self.rounds.saturating_add(1);
+                let usage = &response.usage;
+                self.answered = Some(Answered {
+                    at: self.messages.len(),
+                    tools: response
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolUse { .. })),
+                    tokens: usage
+                        .input_tokens
+                        .saturating_add(usage.cache_read_input_tokens)
+                        .saturating_add(usage.cache_creation_input_tokens)
+                        .saturating_add(usage.output_tokens),
+                    coursed: false,
+                    stop: response.stop_reason,
+                    stop_details: response.stop_details,
+                });
+                if let Some(open) = &mut self.open
+                    && open.turn == out.turn
+                {
+                    open.calls += 1;
+                }
                 self.answer(seq, response.content);
                 Ok(())
             }
             Phase::Compacting { retained } => self.compacted(seq, retained, &response.content),
+            Phase::Replacing {
+                messages,
+                container,
+                lasting,
+            } => {
+                self.messages = messages
+                    .into_iter()
+                    .map(|message| self.kept(message))
+                    .collect();
+                self.container = container;
+                self.last(*lasting);
+                Ok(())
+            }
             phase @ Phase::Tools { .. } => {
                 self.phase = phase;
                 Err(rejected(
@@ -554,7 +1005,7 @@ impl ClaudeFold {
                 );
                 Ok(())
             }
-            phase @ Phase::Compacting { .. } => {
+            phase @ (Phase::Compacting { .. } | Phase::Replacing { .. }) => {
                 self.phase = phase;
                 Err(rejected(
                     seq,
@@ -802,10 +1253,34 @@ impl ClaudeFold {
                 self.template = Some(Template {
                     request: request.clone(),
                     tool_result_tokens: *tool_result_tokens,
+                    rendering: None,
+                });
+                Ok(())
+            }
+            (
+                ClaudeDecision::Rendering {
+                    request,
+                    tool_result_tokens,
+                    policy,
+                    wire_profile,
+                },
+                _,
+            ) => {
+                if !request.messages.is_empty() {
+                    return Err(rejected(seq, "a Claude template carries messages"));
+                }
+                self.template = Some(Template {
+                    request: request.clone(),
+                    tool_result_tokens: *tool_result_tokens,
+                    rendering: Some(Rendering {
+                        policy: policy.clone(),
+                        wire_profile: wire_profile.clone(),
+                    }),
                 });
                 Ok(())
             }
             (ClaudeDecision::Splice { from, to, messages }, _) => {
+                self.place(messages);
                 self.splice(seq, *from, *to, messages)
             }
             (
@@ -834,7 +1309,29 @@ impl ClaudeFold {
                     .inputs
                     .remove(input)
                     .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?;
+                self.placed(&queued);
                 let message = self.kept(queued.message);
+                self.messages.push(message);
+                Ok(())
+            }
+            (
+                ClaudeDecision::Admit {
+                    input,
+                    before,
+                    after,
+                },
+                Phase::Ready,
+            ) => {
+                let input = usize::try_from(*input).expect("u32 fits usize");
+                let queued = self
+                    .inputs
+                    .remove(input)
+                    .ok_or_else(|| rejected(seq, "a Claude admission names no queued input"))?;
+                self.placed(&queued);
+                let mut queued = queued.message;
+                queued.content.splice(0..0, before.iter().cloned());
+                queued.content.extend(after.iter().cloned());
+                let message = self.kept(queued);
                 self.messages.push(message);
                 Ok(())
             }
@@ -844,11 +1341,28 @@ impl ClaudeFold {
                 };
                 Ok(())
             }
+            (
+                ClaudeDecision::Compacted {
+                    messages,
+                    container,
+                    lasting,
+                },
+                Phase::Ready,
+            ) => {
+                self.phase = Phase::Replacing {
+                    messages: messages.clone(),
+                    container: container.clone(),
+                    lasting: lasting.clone(),
+                };
+                Ok(())
+            }
             (ClaudeDecision::Rendered(block), Phase::Tools { .. }) => self.rendered(seq, block),
             (
                 ClaudeDecision::Message(_)
                 | ClaudeDecision::Admitted { .. }
-                | ClaudeDecision::Compacting { .. },
+                | ClaudeDecision::Admit { .. }
+                | ClaudeDecision::Compacting { .. }
+                | ClaudeDecision::Compacted { .. },
                 _,
             ) => Err(rejected(
                 seq,
@@ -858,6 +1372,25 @@ impl ClaudeFold {
                 seq,
                 "a rendered Claude tool result arrived outside a tool round",
             )),
+            (ClaudeDecision::Course(course), _) => {
+                if let Some(answered) = &mut self.answered {
+                    answered.coursed = true;
+                }
+                self.course = course.clone();
+                Ok(())
+            }
+            (ClaudeDecision::Tasks(tasks), _) => {
+                self.tasks = Some(tasks.clone());
+                Ok(())
+            }
+            (
+                ClaudeDecision::CodeCalls {
+                    total,
+                    omitted,
+                    rounds,
+                },
+                _,
+            ) => self.code_calls.extend(seq, *total, *omitted, rounds),
         }
     }
 
@@ -977,4 +1510,129 @@ pub(crate) fn tool_output(
     output.success = !is_error;
     output.metadata = metadata.map(serde_json::value::to_raw_value).transpose()?;
     output.into_wire()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ClaudeCourse {
+    #[serde(default, skip_serializing_if = "crate::agent::FallbackLatch::is_main")]
+    pub(crate) fallback_latch: crate::agent::FallbackLatch,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) escalated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) tool_error_streak: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) summary_refused: bool,
+}
+
+impl ClaudeCourse {
+    fn is_initial(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct CodeCalls {
+    total: u64,
+    omitted: u64,
+    rounds: VecDeque<Value>,
+}
+
+impl CodeCalls {
+    const fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    fn extend(
+        &mut self,
+        seq: u64,
+        total: u64,
+        omitted: u64,
+        rounds: &[Value],
+    ) -> Result<(), FoldError> {
+        let added = total
+            .checked_sub(self.total)
+            .ok_or_else(|| rejected(seq, "Claude code rounds count backwards"))?;
+        let carried = rounds.len() as u64;
+        let held = total
+            .checked_sub(omitted)
+            .filter(|held| carried <= added && carried <= *held)
+            .ok_or_else(|| rejected(seq, "Claude code rounds hold more rounds than they add"))?;
+        if carried < added {
+            self.rounds.clear();
+        }
+        self.rounds.extend(rounds.iter().cloned());
+        let held = usize::try_from(held).expect("held code rounds fit usize");
+        let Some(dropped) = self.rounds.len().checked_sub(held) else {
+            return Err(rejected(
+                seq,
+                "Claude code rounds keep rounds the fold never saw",
+            ));
+        };
+        self.rounds.drain(..dropped);
+        self.total = total;
+        self.omitted = omitted;
+        Ok(())
+    }
+}
+
+pub(crate) struct Standing {
+    pub(crate) course: ClaudeCourse,
+    pub(crate) effort_pin: crate::agent::EffortPin,
+    pub(crate) active_context_tokens: Option<u64>,
+    pub(crate) tokens_anchor: u64,
+    pub(crate) suppressed: bool,
+    pub(crate) rapid_compactions: u8,
+    pub(crate) rounds_since_compaction: u8,
+    pub(crate) tasks: Option<Value>,
+    pub(crate) code_rounds: Vec<Value>,
+    pub(crate) code_omitted: u64,
+}
+
+impl ClaudeFold {
+    pub(crate) fn standing(&self) -> Standing {
+        let effort_pin = match &self.template {
+            Some(template) if template.request.effort_updates => crate::agent::EffortPin::Pinned(
+                template
+                    .request
+                    .output_config
+                    .as_ref()
+                    .and_then(|config| config.effort),
+            ),
+            _ => crate::agent::EffortPin::Unpinned,
+        };
+        Standing {
+            course: self.course.clone(),
+            effort_pin,
+            active_context_tokens: match (
+                crate::sim::mutated(crate::sim::Mutation::ResumeEstimatesContext),
+                &self.open,
+            ) {
+                (true, _) => Some(self.context_tokens(&self.messages)),
+                (false, _) => Some(self.context()),
+            },
+            tokens_anchor: self.open.as_ref().map_or(0, |open| open.anchor),
+            suppressed: self.continuing,
+            rapid_compactions: self.rapid,
+            rounds_since_compaction: self.rounds.saturating_sub(u8::from(self.replays())),
+            tasks: self.tasks.clone(),
+            code_rounds: self.code_calls.rounds.iter().cloned().collect(),
+            code_omitted: self.code_calls.omitted,
+        }
+    }
+
+    pub(crate) const fn course(&self) -> &ClaudeCourse {
+        &self.course
+    }
+
+    pub(crate) const fn tasks(&self) -> Option<&Value> {
+        self.tasks.as_ref()
+    }
+
+    pub(crate) const fn code_rounds_total(&self) -> u64 {
+        self.code_calls.total
+    }
 }

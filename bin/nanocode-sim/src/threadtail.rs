@@ -35,12 +35,19 @@ const RUNS_ROWS: Range<u64> = 2..9;
 const RUNS_ROWS_PPM: u64 = 500_000;
 const ROWS_BOUND: Range<u64> = 2..9;
 const BEYOND_RETAINED: Range<u64> = 1..17;
+const FLIP_BEFORE: Range<u64> = 16..33;
+const FLIP_AFTER: Range<u64> = 2..17;
+const FLIP_REPLACES: Range<u64> = 4..9;
+const FLIP_ROWS: Range<u64> = 3..9;
+const FLIP_REOPEN_PPM: u64 = 500_000;
+const FLIP_INTERIOR_PAGES: usize = 1;
 
 #[derive(Clone, Copy)]
 struct Shape {
     body: usize,
     message: usize,
     page: usize,
+    scrambled: bool,
 }
 
 struct Opened {
@@ -67,30 +74,44 @@ fn hash(kind: u64, at: usize) -> String {
     format!("b3:{:064x}", (kind << 48) + at as u64)
 }
 
-fn inline(value: &Value) -> Arc<str> {
-    Arc::from(format!("={value}"))
+fn keyed(shape: Shape, kind: u64, at: usize) -> String {
+    if !shape.scrambled {
+        return hash(kind, at);
+    }
+    let ordered = (kind << 48) + at as u64;
+    let mut mixed = ordered.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    format!("b3:{mixed:016x}{ordered:048x}")
+}
+
+fn inline(value: &Value) -> nanocode_durability_core::Text {
+    format!("={value}").into()
 }
 
 fn records(shape: Shape, at: usize) -> Vec<StoreRecord> {
     let page = at / shape.page;
-    let page_keys: Vec<String> = (page * shape.page..=at).map(|key| hash(1, key)).collect();
+    let page_keys: Vec<String> = (page * shape.page..=at)
+        .map(|key| keyed(shape, 1, key))
+        .collect();
     let pages: Vec<String> = (0..page)
-        .map(|sealed| hash(2, sealed * shape.page + shape.page - 1))
-        .chain(std::iter::once(hash(2, at)))
+        .map(|sealed| keyed(shape, 2, sealed * shape.page + shape.page - 1))
+        .chain(std::iter::once(keyed(shape, 2, at)))
         .collect();
     vec![
         StoreRecord {
-            key: hash(1, at),
+            key: keyed(shape, 1, at),
             value: inline(
                 &json!({"role": "assistant", "text": prose(at, "message", shape.message)}),
             ),
         },
         StoreRecord {
-            key: hash(2, at),
+            key: keyed(shape, 2, at),
             value: inline(&json!({"messages": page_keys})),
         },
         StoreRecord {
-            key: hash(3, at),
+            key: keyed(shape, 3, at),
             value: inline(&json!({"pages": pages})),
         },
     ]
@@ -118,6 +139,49 @@ async fn open(host: &Arc<MemoryLog>, policy: Policy) -> Result<Opened, StoreErro
     let mut store = log.store();
     let owner = store.acquire(STATE, OwnerId::new()).await?.owner;
     Ok(Opened { log, store, owner })
+}
+
+async fn acquired(log: Arc<OneLog>) -> Result<Opened, StoreError> {
+    let mut store = log.store();
+    let owner = store.acquire(STATE, OwnerId::new()).await?.owner;
+    Ok(Opened { log, store, owner })
+}
+
+async fn unread(host: &Arc<MemoryLog>, policy: Policy, at: usize) -> Result<Opened, String> {
+    let log = nanocode::turnlog::thread_scope_sim::open(
+        Arc::clone(host) as Arc<dyn LogHost>,
+        SCOPE,
+        policy,
+    )
+    .await
+    .map_err(|error| format!("the log opens: {error}"))?;
+    for turn in 0..FLIP_ROWS.end {
+        let request = format!("unread-{at}-{turn}");
+        let submission = Submission {
+            request_id: request.clone(),
+            prompt: Prompt::new(prose(at, "unread", BODY_BYTES.start as usize)),
+            hand: None,
+            metadata: raw(&json!({ "unread": at, "turn": turn })),
+        };
+        match log.submit(&submission).await {
+            Ok(Submitted::Accepted { .. }) => {}
+            answer => return Err(format!("an unread turn submits as {answer:?}")),
+        }
+        match log.start(&request).await {
+            Ok(Some(_)) => {}
+            answer => return Err(format!("an unread turn starts as {answer:?}")),
+        }
+        match log
+            .finish(&request, TurnState::Completed, &Map::new())
+            .await
+        {
+            Ok(Some(_)) => {}
+            answer => return Err(format!("an unread turn finishes as {answer:?}")),
+        }
+    }
+    acquired(log)
+        .await
+        .map_err(|error| format!("the state is acquired: {error}"))
 }
 
 async fn turn(opened: &mut Opened, shape: Shape, at: usize) -> Result<u64, String> {
@@ -164,20 +228,20 @@ async fn churned(
             };
             let held: Vec<String> = read
                 .iter()
-                .map(|key| hash(1, *key))
-                .chain(read.iter().map(|key| hash(2, *key)))
-                .chain(std::iter::once(hash(3, key - 1)))
+                .map(|key| keyed(shape, 1, *key))
+                .chain(read.iter().map(|key| keyed(shape, 2, *key)))
+                .chain(std::iter::once(keyed(shape, 3, key - 1)))
                 .collect();
             store
                 .read_records(STATE, &held)
                 .await
                 .map_err(|error| format!("turn {at} reads: {error}"))?;
         }
-        let payload = json!({"turn": at, "history": hash(3, key)}).to_string();
+        let payload = json!({"turn": at, "history": keyed(shape, 3, key)}).to_string();
         let mut written = records(shape, key);
         if scratch {
             written.push(StoreRecord {
-                key: hash(4, key),
+                key: keyed(shape, 4, key),
                 value: inline(&json!({"scratch": prose(key, "scratch", shape.message)})),
             });
         }
@@ -357,6 +421,7 @@ pub(crate) fn run(rng: &mut Rng, world: &World) {
             .expect("a byte count fits"),
         page: usize::try_from(rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end))
             .expect("a page size fits"),
+        scrambled: false,
     };
     let bound_turns = rng.range(BOUND_TURNS.start, BOUND_TURNS.end);
     let turns = bound_turns * rng.range(TURNS_PER_BOUND.start, TURNS_PER_BOUND.end);
@@ -524,6 +589,7 @@ pub(crate) fn defaults(rng: &mut Rng, world: &World) {
             .expect("a byte count fits"),
         page: usize::try_from(rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end))
             .expect("a page size fits"),
+        scrambled: false,
     };
     let beyond = usize::try_from(rng.range(BEYOND_RETAINED.start, BEYOND_RETAINED.end))
         .expect("a turn count fits");
@@ -573,6 +639,18 @@ pub(crate) fn defaults(rng: &mut Rng, world: &World) {
     kept(world, &reopened, &defaults, turns);
 }
 
+pub(crate) fn run_released(rng: &mut Rng, world: &World) {
+    released();
+    run(rng, world);
+    unreleased();
+}
+
+pub(crate) fn defaults_released(rng: &mut Rng, world: &World) {
+    released();
+    defaults(rng, world);
+    unreleased();
+}
+
 fn released() {
     nanocode_turnlog::sim::release_paged_root(true);
     nanocode_turnlog::sim::release_paged_blobs(true);
@@ -607,7 +685,7 @@ fn on<T>(world: &World, what: &str, future: impl Future<Output = T>) -> Option<T
 
 fn runs_resumed(
     world: &World,
-    host: &Arc<MemoryLog>,
+    (host, shape): (&Arc<MemoryLog>, Shape),
     policy: &Policy,
     (turn, last): (usize, usize),
 ) -> bool {
@@ -624,7 +702,7 @@ fn runs_resumed(
             return false;
         }
     };
-    let payload = json!({"turn": turn, "history": hash(3, last)}).to_string();
+    let payload = json!({"turn": turn, "history": keyed(shape, 3, last)}).to_string();
     let missing = reached.iter().find(|(_, value)| value.is_none());
     if state.revision != last as u64 + 1 || state.payload.as_deref() != Some(payload.as_str()) {
         flag(
@@ -656,6 +734,7 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
             .expect("a byte count fits"),
         page: usize::try_from(rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end))
             .expect("a page size fits"),
+        scrambled: false,
     };
     let turns =
         usize::try_from(rng.range(RUNS_TURNS.start, RUNS_TURNS.end)).expect("a turn count fits");
@@ -693,7 +772,8 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
     for at in 0..turns {
         let step = u64::try_from(at).expect("a turn fits");
         if step % reopen == 0 {
-            if at > 0 && !runs_resumed(world, &host, &policy, (at - 1, at * replaces - 1)) {
+            if at > 0 && !runs_resumed(world, (&host, shape), &policy, (at - 1, at * replaces - 1))
+            {
                 return;
             }
             let Some(reopened) = opened(world) else {
@@ -753,7 +833,12 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
         }
     }
     drop(log);
-    if !runs_resumed(world, &host, &policy, (turns - 1, turns * replaces - 1)) {
+    if !runs_resumed(
+        world,
+        (&host, shape),
+        &policy,
+        (turns - 1, turns * replaces - 1),
+    ) {
         return;
     }
     let ratio = Policy::SNAPSHOT_COST_RATIO as u64;
@@ -775,4 +860,92 @@ pub(crate) fn runs(rng: &mut Rng, world: &World) {
             ),
         );
     }
+}
+
+pub(crate) fn flipped(rng: &mut Rng, world: &World) {
+    nanocode_turnlog::sim::split_interiors(Some(FLIP_INTERIOR_PAGES));
+    flip(rng, world);
+    nanocode_turnlog::sim::split_interiors(None);
+}
+
+fn flip(rng: &mut Rng, world: &World) {
+    let shape = Shape {
+        body: usize::try_from(rng.range(BODY_BYTES.start, BODY_BYTES.end))
+            .expect("a byte count fits"),
+        message: usize::try_from(rng.range(MESSAGE_BYTES.start, MESSAGE_BYTES.end))
+            .expect("a byte count fits"),
+        page: usize::try_from(rng.range(PAGE_MESSAGES.start, PAGE_MESSAGES.end))
+            .expect("a page size fits"),
+        scrambled: true,
+    };
+    let before =
+        usize::try_from(rng.range(FLIP_BEFORE.start, FLIP_BEFORE.end)).expect("a turn count fits");
+    let after =
+        usize::try_from(rng.range(FLIP_AFTER.start, FLIP_AFTER.end)).expect("a turn count fits");
+    let replaces =
+        usize::try_from(rng.range(FLIP_REPLACES.start, FLIP_REPLACES.end)).expect("a count fits");
+    let rows =
+        usize::try_from(rng.range(FLIP_ROWS.start, FLIP_ROWS.end)).expect("a row count fits");
+    let policy = runs_policy(Some(rows));
+    let reopen = rng.range(REOPEN_EVERY.start, REOPEN_EVERY.end);
+    let reopen_at_flip = rng.chance(FLIP_REOPEN_PPM);
+    let host = Arc::new(MemoryLog::new());
+    let mut log: Option<Opened> = None;
+    for at in 0..before + after {
+        let flipped = at >= before;
+        let step = u64::try_from(at).expect("a turn fits");
+        if log.is_none() || step % reopen == 0 || (at == before && reopen_at_flip) {
+            if flipped && !runs_resumed(world, (&host, shape), &policy, (at - 1, at * replaces - 1))
+            {
+                return;
+            }
+            let opening = unread(&host, policy.clone(), at);
+            let opened = if flipped {
+                on(world, "a flipped open", opening)
+            } else {
+                driven(world, "an unflipped open", opening)
+            };
+            match opened {
+                Some(Ok(opened)) => log = Some(opened),
+                Some(Err(error)) => {
+                    flag(
+                        &world.wrong,
+                        format!(
+                            "flip: at turn {at} of a flip to index runs at turn {before}, {error}"
+                        ),
+                    );
+                    return;
+                }
+                None => return,
+            }
+        }
+        let Some(opened) = log.as_mut() else {
+            return;
+        };
+        let turn = churned(opened, shape, at, true, replaces);
+        let done = if flipped {
+            on(world, "a flipped turn", turn)
+        } else {
+            driven(world, "an unflipped turn", turn)
+        };
+        match done {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                flag(
+                    &world.wrong,
+                    format!("flip: turn {at} of a flip to index runs at turn {before}: {error}"),
+                );
+                return;
+            }
+            None => return,
+        }
+    }
+    drop(log);
+    let turns = before + after;
+    runs_resumed(
+        world,
+        (&host, shape),
+        &policy,
+        (turns - 1, turns * replaces - 1),
+    );
 }

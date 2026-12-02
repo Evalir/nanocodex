@@ -48,6 +48,8 @@ pub struct Defaults<C, A, F = ()> {
     servers: Vec<RunnerServerConfig>,
     #[cfg(not(target_family = "wasm"))]
     tool_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    #[cfg(not(target_family = "wasm"))]
+    direct_code_tools: Vec<String>,
 }
 
 impl<C, A, F> Default for Defaults<C, A, F> {
@@ -70,6 +72,8 @@ impl<C, A, F> Default for Defaults<C, A, F> {
             servers: Vec::new(),
             #[cfg(not(target_family = "wasm"))]
             tool_environment: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            direct_code_tools: Vec::new(),
         }
     }
 }
@@ -84,6 +88,8 @@ pub struct Services {
     runners_disabled: bool,
     #[cfg(not(target_family = "wasm"))]
     processes: nanocode_process::NativeProcessExecutors,
+    #[cfg(not(target_family = "wasm"))]
+    direct_code_tools: Arc<[String]>,
 }
 
 impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
@@ -173,6 +179,7 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
                 processes: nanocode_process::NativeProcessExecutors::with_environment(
                     self.tool_environment,
                 ),
+                direct_code_tools: self.direct_code_tools.into(),
             }))
         }
         #[cfg(target_family = "wasm")]
@@ -224,6 +231,9 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     fn tool_environment(&mut self, environment: Vec<(std::ffi::OsString, std::ffi::OsString)>) {
         self.tool_environment.extend(environment);
     }
+    fn direct_code_tools(&mut self, names: Vec<String>) {
+        self.direct_code_tools.extend(names);
+    }
 }
 
 impl HostServices for Services {
@@ -246,8 +256,13 @@ impl HostServices for Services {
             if remote {
                 return Ok(Vec::new());
             }
-            Ok(computer::shared(computer::connect(computer).await.as_ref()))
+            Ok(computer::connect(computer).await)
         })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn direct_code_tools(&self) -> Arc<[String]> {
+        Arc::clone(&self.direct_code_tools)
     }
 
     fn prepare_tools(
@@ -256,6 +271,11 @@ impl HostServices for Services {
         tools: Tools,
         store: Option<SharedStore>,
     ) -> std::result::Result<Tools, ToolsBuildError> {
+        #[cfg(not(target_family = "wasm"))]
+        let tools = match self.direct_code_tools.is_empty() {
+            true => tools,
+            false => tools.direct_code_tools(self.direct_code_tools.iter().cloned()),
+        };
         #[cfg(not(target_family = "wasm"))]
         {
             self.agents

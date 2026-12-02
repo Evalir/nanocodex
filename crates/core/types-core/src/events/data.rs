@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -595,12 +595,12 @@ pub struct ContextNotice {
 #[derive(Clone, Debug)]
 pub struct TransportEvent {
     kind: AgentEventKind,
-    payload: Arc<RawValue>,
+    payload: super::EventPayload,
 }
 
 impl TransportEvent {
     #[doc(hidden)]
-    pub const fn new(kind: AgentEventKind, payload: Arc<RawValue>) -> Self {
+    pub const fn new(kind: AgentEventKind, payload: super::EventPayload) -> Self {
         Self { kind, payload }
     }
 

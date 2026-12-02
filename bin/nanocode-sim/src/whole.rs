@@ -1353,6 +1353,9 @@ pub fn simulate(seed: u64, options: WholeOptions) -> WholeOutcome {
             nanocode_subagents::sim::Mutation::RemoteConversationClaimed,
         );
     }
+    if options.child_mutation == ChildMutation::ResumeMessaged {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::RemoteResumeMessaged);
+    }
     let shape = Shape::of(seed, options);
     if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {
         eprintln!("RUN seed {seed}");

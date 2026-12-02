@@ -6,7 +6,7 @@ use crate::{
     agent::TOOL_RESULT_TOKEN_LIMIT,
     prompt::{AUDIO_UNSUPPORTED, IMAGE_FILE_UNSUPPORTED, IMAGE_UNPROCESSABLE},
 };
-use nanocode_agent_core::{AgentHandle, NanocodeError, Result};
+use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, Result};
 use nanocode_tool_host::{
     SessionEnvironment, ToolContext, ToolDefinition as RuntimeDefinition, ToolInput, ToolOutput,
     Tools,
@@ -19,6 +19,13 @@ use nanocode_tool_host::{
 use serde_json::{Value, json};
 
 const SURFACED_DOCUMENTS: usize = 4;
+const HELD_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InstallMode {
+    pub(crate) headless: bool,
+    pub(crate) host_reinvokes_root: bool,
+}
 
 pub(crate) fn calling_session(
     fixed: Option<&SessionEnvironment>,
@@ -119,14 +126,14 @@ pub fn install_shared_tools(
     handle: &AgentHandle,
     selected: Tools,
 ) -> Result<ClaudeTools> {
-    install(&selected, workspace, handle, false)
+    install(&selected, workspace, handle, InstallMode::default())
 }
 
 pub(super) fn install(
     tools: &Tools,
     workspace: PathBuf,
     handle: &AgentHandle,
-    headless: bool,
+    mode: InstallMode,
 ) -> Result<ClaudeTools> {
     let tools = tools
         .clone()
@@ -191,9 +198,10 @@ pub(super) fn install(
         })
     }));
     let cell_yield = tools.cell_yield();
-    let held =
-        (headless && tools.has_code_mode_host() && handle.root_session_id() == handle.session_id())
-            .then(Arc::<Watches>::default);
+    let subagent = handle.origin() == Origin::Subagent;
+    let subagent_hold = mode.host_reinvokes_root && subagent;
+    let held = (tools.has_code_mode_host() && ((mode.headless && !subagent) || subagent_hold))
+        .then(Arc::<Watches>::default);
     if !tools.has_code_mode_host() {
         native = catalog(native, &runtime, handle.session_id(), cell_yield, None)?;
     } else {
@@ -215,9 +223,10 @@ pub(super) fn install(
             handle.session_id(),
             cell_yield.unwrap_or(nanocode_tool_host::code_mode_spec::DEFAULT_YIELD),
             watches,
+            subagent_hold,
         );
     }
-    native.shared_catalog = Some((tools, workspace, handle.clone()));
+    native.shared_catalog = Some((tools, workspace, handle.clone(), mode));
     Ok(native)
 }
 
@@ -227,6 +236,7 @@ fn hold_hand_jobs(
     session_id: &str,
     wait: std::time::Duration,
     watches: Arc<Watches>,
+    subagent_hold: bool,
 ) -> ClaudeTools {
     let steer: Arc<nanocode_sync::Atom<Option<crate::agent::Steer>>> = Arc::default();
     let bound = Arc::clone(&steer);
@@ -236,19 +246,29 @@ fn hold_hand_jobs(
         .agent_bound(move |_, steer| {
             bound.set(Some(Arc::clone(steer)));
         })
-        .turn_hold(move || {
+        .turn_hold(move |steered| {
             let runtime = Arc::clone(&runtime);
             let session_id = Arc::clone(&session_id);
             let steer = Option::clone(&steer.get());
             let watches = Arc::clone(&watches);
             async move {
                 loop {
-                    let wait = watches.left().map_or(wait, |left| left.min(wait));
+                    let mut wait = watches.left().map_or(wait, |left| left.min(wait));
+                    if subagent_hold {
+                        wait = wait.min(HELD_POLL);
+                    }
                     let jobs = match runtime.hand_notices(&session_id, wait).await {
                         Ok(jobs) => jobs,
                         Err(error) => {
                             nanocode_trace::warn!(target: "nanocode_claude", %error, "background job notices from the hand are unavailable");
-                            return;
+                            if !subagent_hold {
+                                return;
+                            }
+                            nanocode_platform::sleep(HELD_POLL).await;
+                            if steered.has_changed().unwrap_or(true) {
+                                return;
+                            }
+                            continue;
                         }
                     };
                     let notices = watches.notices(&runtime, &session_id, jobs.notices).await;
@@ -257,6 +277,9 @@ fn hold_hand_jobs(
                         false => None,
                     };
                     if notices.is_empty() && prompt.is_none() {
+                        if subagent_hold && steered.has_changed().unwrap_or(true) {
+                            return;
+                        }
                         if jobs.busy {
                             continue;
                         }

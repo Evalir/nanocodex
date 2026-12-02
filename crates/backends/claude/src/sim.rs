@@ -26,6 +26,42 @@ pub enum Mutation {
     RecordReadUnreserved,
     ResponseTypedKept,
     RecordReadUncapped,
+    ResponseIndexParsed,
+    EventPayloadCopied,
+    ToolInputKept,
+    HoldSubscribesFirst,
+    RecordsUnkept,
+    FoldResumeReadmits,
+    CodeCallsDropped,
+    KeptToolsStayStatic,
+    CompactionStaysHarness,
+    UnresolvedReadReportedUnknown,
+    RetryReadmits,
+    StandingUnrestored,
+    ImagesKeptAsBlobs,
+    InitialNoticeReopened,
+    DeferredJournalOnStore,
+    ReceiptsBelowWindow,
+    CompactionForgetsLasting,
+    RestoredOwnersHeld,
+    ResumeEstimatesContext,
+    AdmittedBaseKept,
+    SettledRoundUnreplayed,
+    TokensAnchorUnrestored,
+    ResumeForgetsUsage,
+    FactsSteerUnwritten,
+    FactsSteerFoldIgnored,
+    FactsPlacedSteerCarried,
+    FactsSteersUnconsumed,
+    EscalationReplaySkipped,
+    SummaryRefusalForgotten,
+    CompactionPaceUnrestored,
+    CompactionBeforeReplay,
+    FactsChildInMemory,
+    FactsRedispatches,
+    FactsReconcileIgnored,
+    FinalAnswerAsked,
+    FactsStaleFoldKept,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -36,6 +72,16 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub(crate) fn reopened(builder: crate::ClaudeBuilder, notice: &str) -> crate::ClaudeBuilder {
+    if !mutated(Mutation::InitialNoticeReopened) {
+        return builder;
+    }
+    builder.initial_developer_notices(vec![(
+        nanocode_platform::uuid_v7().to_string(),
+        notice.to_owned(),
+    )])
 }
 
 std::thread_local! {

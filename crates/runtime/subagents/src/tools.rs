@@ -73,9 +73,9 @@ macro_rules! recovers {
 fn answered(result: ToolResult) -> ToolOutput {
     result.unwrap_or_else(|error| ToolOutput::error(error.to_string()))
 }
-const SPAWN_AGENT_TOOL: &str = "spawn_agent";
-const SUBMIT_RESULT_TOOL: &str = "submit_result";
-const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
+pub(crate) const SPAWN_AGENT_TOOL: &str = "spawn_agent";
+pub(crate) const SUBMIT_RESULT_TOOL: &str = "submit_result";
+pub(crate) const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
 const LIST_AGENTS_TOOL: &str = "list_agents";
 const LIST_MODELS_TOOL: &str = "list_models";
 const WAIT_AGENT_TOOL: &str = "wait_agent";
@@ -675,6 +675,132 @@ pub async fn start_agent_with(
     start_agent_with_host_context(parent, registry, session_id, task, options, host_context).await
 }
 
+#[doc(hidden)]
+pub async fn start_agent_called(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    session_id: &str,
+    task: AgentTask,
+    call_id: &str,
+) -> AgentToolResult<AgentStartReport> {
+    let host_context = registry.host_context_for_session(session_id).await;
+    start_child(
+        parent,
+        registry,
+        session_id,
+        task,
+        SpawnOptions::new(),
+        None,
+        host_context,
+        false,
+        None,
+        Some(call_id),
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn reopen_facts(
+    parent: &AgentHandle,
+    registry: &Arc<Registry>,
+    root_session_id: &str,
+) -> AgentToolResult<crate::facts::Tree> {
+    registry.register_handle(parent.clone());
+    let host = registry
+        .facts_host(root_session_id)
+        .ok_or("a facts-only root reopens only with its facts host kept")?;
+    let tree = crate::facts::rebuild(
+        &*host.logs,
+        &*host.calls,
+        host.probe.as_deref(),
+        root_session_id,
+    )
+    .await?;
+    registry.facts_reopened(root_session_id, &tree);
+    registry.load_providers().await;
+    let providers = registry.spawn_policy().providers;
+    let host_context = registry.host_context_for_session(root_session_id).await;
+    for child in &tree.children {
+        if !child.acknowledged && !child.started {
+            continue;
+        }
+        let (task, options, budget) = serde_json::from_slice::<SpawnAgentTask>(&child.input)?
+            .into_parts_with_parent(Some(parent.harness_family()), providers.as_deref())?;
+        let parent_id = if child.of.parent == root_session_id {
+            None
+        } else {
+            Some(
+                registry
+                    .agent_for_session(root_session_id, &child.of.parent)
+                    .await
+                    .ok_or("a reopened child names a parent the task tree does not hold")?,
+            )
+        };
+        let contract = OutputContract::compile(&task.output_schema)?;
+        let descriptor = AgentDescriptor {
+            id: child.of.agent_id,
+            session_id: child.state.clone(),
+            role: task.role,
+            task: task.task,
+            parent: parent_id,
+            model: options.selected_harness_model(),
+            thinking: options.selected_thinking(),
+            reasoning_mode: options.selected_reasoning_mode().unwrap_or_default(),
+            budget_usd: budget,
+        };
+        let mut unstarted = super::durable::Unstarted::of(&options);
+        unstarted.reopened = child.started
+            && child.open.is_none()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsReopenRestarts);
+        let settled = unstarted.reopened;
+        registry
+            .insert_unstarted(
+                root_session_id.to_owned(),
+                descriptor.clone(),
+                host_context.clone(),
+                contract,
+                Some(super::durable::Spawned {
+                    session: child.of.parent.clone(),
+                    call: child.of.call.clone(),
+                }),
+                unstarted,
+            )
+            .await?;
+        registry.send(root_session_id, AgentUpdate::Added(descriptor));
+        let capacity = registry.reserve_turn().await?;
+        start_unstarted(registry, root_session_id, child.of.agent_id, capacity).await;
+        if settled {
+            registry
+                .facts_settled(root_session_id, child.of.agent_id, child.output.clone())
+                .await;
+        }
+    }
+    for sent in tree
+        .undelivered()
+        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsReopenForgetsSends))
+    {
+        let SendMessageTask {
+            agent_id,
+            message,
+            priority,
+            purpose,
+            in_reply_to,
+        } = serde_json::from_slice(&sent.input)?;
+        registry
+            .send_message(
+                &sent.parent,
+                Some(&sent.call),
+                agent_id,
+                priority,
+                purpose,
+                in_reply_to,
+                message,
+            )
+            .await?;
+    }
+    Ok(tree)
+}
+
 pub async fn start_fork_agent(
     parent: &AgentHandle,
     registry: &Arc<Registry>,
@@ -794,6 +920,10 @@ fn start_child<'a>(
                     .as_ref()
                     .map_or_else(|| options.clone(), |route| route.options(options.clone())),
             )?
+        };
+        let options = match registry.facts_child(session_id, call_id) {
+            Some(child) if !fork => options.session_id(&child),
+            _ => options,
         };
         let (child, events) = if fork {
             parent.fork(ForkRequest::latest()).await?
@@ -933,7 +1063,9 @@ async fn enqueue_child(
     };
     let descriptor = AgentDescriptor {
         id,
-        session_id: nanocode_platform::uuid_v7().to_string(),
+        session_id: registry
+            .facts_child(session_id, Some(call_id))
+            .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string()),
         role: role.clone(),
         task,
         parent: reservation.parent,
@@ -1090,6 +1222,9 @@ fn build_unstarted<'a>(
                 schema,
             )
             .await?;
+        if child.unstarted.reopened {
+            return Ok(());
+        }
         let brief = registry
             .briefed(&child.descriptor.session_id, &child.descriptor.task)
             .await?;
@@ -1699,6 +1834,20 @@ impl SendAgentMessage {
                 .await?
         {
             return json_output(&receipt);
+        }
+        if resumed {
+            let to = registry
+                .child_session_id(context.session_id(), agent_id)
+                .await
+                .ok();
+            if to.is_some_and(|to| {
+                registry.facts_delivered(context.session_id(), &to, context.call_id())
+            }) {
+                return json_output(&serde_json::json!({
+                    "to_agent_id": agent_id,
+                    "delivered": true,
+                }));
+            }
         }
         #[cfg(not(target_family = "wasm"))]
         let receipt = registry

@@ -310,7 +310,8 @@ impl RuntimeBackend for CodexHarness {
                     let (deferred, existing, _seed) = builder
                         .clone()
                         .session_id(session_id)
-                        .deferred_durability(&state, record, text.clone());
+                        .deferred_durability(&state, record, text.clone())
+                        .await?;
                     let built = nanocode_trace::info_span!("codex.session.build")
                         .in_scope(|| deferred.build());
                     match nanocode_agent_core::Agent::persist_created(built).await {

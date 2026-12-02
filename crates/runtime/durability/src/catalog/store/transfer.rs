@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nanocode_agent_core::Origin;
 use serde::{Deserialize, Serialize};
@@ -794,7 +791,7 @@ impl BranchImport {
             .into_iter()
             .map(|(key, value)| StoreRecord {
                 key: key.to_owned(),
-                value: Arc::clone(value),
+                value: value.clone(),
             })
             .collect();
         let mut staged = state.clone();

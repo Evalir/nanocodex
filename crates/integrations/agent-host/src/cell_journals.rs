@@ -302,7 +302,7 @@ fn blanked(cell_id: u64, cell: Cell) -> Vec<StoreRecord> {
     keys.into_iter()
         .map(|key| StoreRecord {
             key,
-            value: Arc::default(),
+            value: Default::default(),
         })
         .collect()
 }
@@ -553,7 +553,7 @@ async fn save_stored(
         if let Some(previous) = saved.clone() {
             records.push(StoreRecord {
                 key: previous,
-                value: Arc::default(),
+                value: Default::default(),
             });
         }
         let key = payload.key().to_owned();

@@ -179,6 +179,17 @@ impl ModelRun {
                 );
             }
         }
+        super::facts::fact_compaction(
+            self.execution_steps.as_ref(),
+            factory.profile().logical_turn(),
+            self.defaults,
+            &sent_history(
+                &conversation.managed.generation_request(),
+                self.model,
+                &self.config,
+            ),
+        )
+        .await?;
         self.force_compaction = false;
         Ok(true)
     }
@@ -460,7 +471,7 @@ impl ModelRun {
                 model.wire_thinking(effort.effort),
             ));
         }
-        let history = evict_images(&history, model);
+        let history = sent_history(&history, model, &self.config);
         let started_at = Instant::now();
         self.stats.compactions += 1;
         self.events.emit(

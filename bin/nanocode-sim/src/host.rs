@@ -16,6 +16,19 @@ pub const SIMULATED_START_UNIX_SECS: u64 = 1_794_441_600;
 pub const SIMULATED_BUILD: &str = "nanocode-sim";
 
 static EXECUTABLE_BUILD: AtomicBool = AtomicBool::new(false);
+static REAL_OUTSIDE_SEEDS: AtomicBool = AtomicBool::new(false);
+static REAL_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Lets a thread that runs no seed use the real clock, timers and tasks, for a measurement that
+/// reaches a real server (the memory report's Postgres log). Off by default, when the host refuses
+/// any use outside a seed.
+pub fn real_outside_seeds() {
+    REAL_OUTSIDE_SEEDS.store(true, Ordering::SeqCst);
+}
+
+fn outside() -> bool {
+    REAL_OUTSIDE_SEEDS.load(Ordering::Acquire) && CURRENT.with_borrow(Option::is_none)
+}
 
 pub fn build_from_executable(read: bool) {
     EXECUTABLE_BUILD.store(read, Ordering::SeqCst);
@@ -107,19 +120,39 @@ fn origin() -> Instant {
 
 impl Host for SimulatedHost {
     fn now(&self) -> Instant {
+        if outside() {
+            return Instant::now();
+        }
         with(|simulation| simulation.started + Duration::from_nanos(simulation.clock.now_ns()))
     }
 
     fn system_time(&self) -> SystemTime {
+        if outside() {
+            return SystemTime::now();
+        }
         let now_ns = with(|simulation| simulation.clock.now_ns());
         UNIX_EPOCH + Duration::from_secs(SIMULATED_START_UNIX_SECS) + Duration::from_nanos(now_ns)
     }
 
     fn sleep(&self, duration: Duration) -> HostFuture {
+        if outside() {
+            return Box::pin(nanocode_executor::sleep(duration));
+        }
         with(|simulation| Box::pin(simulation.clock.sleep(duration)))
     }
 
     fn fill_random(&self, bytes: &mut [u8]) -> std::io::Result<()> {
+        if outside() {
+            let mut rng = Rng::derive(
+                REAL_DRAWS.fetch_add(1, Ordering::AcqRel),
+                "real-outside-seeds",
+            );
+            for chunk in bytes.chunks_mut(size_of::<u64>()) {
+                let drawn = rng.draw().to_le_bytes();
+                chunk.copy_from_slice(&drawn[..chunk.len()]);
+            }
+            return Ok(());
+        }
         with(|simulation| {
             for chunk in bytes.chunks_mut(size_of::<u64>()) {
                 let drawn = simulation.random.draw().to_le_bytes();
@@ -137,6 +170,9 @@ impl Host for SimulatedHost {
     }
 
     fn uuid_stamps(&self) -> Option<&AtomicU64> {
+        if outside() {
+            return None;
+        }
         Some(with(|simulation| simulation.stamps))
     }
 
@@ -148,7 +184,15 @@ impl Host for SimulatedHost {
         }))
     }
 
+    fn drives_blocking(&self) -> bool {
+        CURRENT.with_borrow(Option::is_some)
+    }
+
     fn spawn(&self, future: HostFuture) {
+        if outside() {
+            drop(nanocode_executor::spawn(future));
+            return;
+        }
         let site = if std::env::var_os("NANOCODE_SIM_POLLS").is_some() {
             let trace = std::backtrace::Backtrace::force_capture().to_string();
             if std::env::var_os("NANOCODE_SIM_RAW").is_some() {

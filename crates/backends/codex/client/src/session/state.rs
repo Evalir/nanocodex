@@ -213,6 +213,16 @@ impl ManagedSessionState {
         self.append(items);
     }
 
+    pub fn supersede_client_authored(&mut self, superseded: impl Fn(&ResponseItem) -> bool) {
+        let client_authored = &self.client_authored;
+        let trailing = self.context.trailing(|item| {
+            item.id()
+                .is_some_and(|id| client_authored.contains(id.as_str()))
+        });
+        let start = (self.context.len() - trailing).max(self.delta_start);
+        self.context.retain_from(start, |item| !superseded(item));
+    }
+
     #[must_use]
     pub const fn client_authored(&self) -> &BTreeSet<String> {
         &self.client_authored
@@ -294,6 +304,22 @@ impl ManagedSessionState {
         self.previous_response_id = (!response_id.is_empty()).then_some(response_id);
     }
 
+    pub fn resume_continuation(
+        &mut self,
+        previous_response_id: &str,
+        delta_start: usize,
+    ) -> Result<(), ManagedSessionStateError> {
+        if previous_response_id.is_empty() {
+            return Err(ManagedSessionStateError::MissingResponseId);
+        }
+        if delta_start > self.context.len() {
+            return Err(ManagedSessionStateError::ContinuationOutsideHistory);
+        }
+        self.previous_response_id = Some(previous_response_id.to_owned());
+        self.delta_start = delta_start;
+        Ok(())
+    }
+
     pub fn clear_delta(&mut self) {
         self.delta_start = self.context.len();
     }
@@ -322,7 +348,6 @@ impl ManagedSessionState {
         let (full, repaired) = self.context.prompt_items_with_repair();
         RequestHistory {
             full,
-            incremental: self.context.shared_items(),
             incremental_start: self.delta_start,
             previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
             repaired,
@@ -357,7 +382,6 @@ impl ManagedSessionState {
     pub fn compaction_request(&self) -> RequestHistory {
         let (full, repaired) = self.context.prompt_items_with_repair();
         RequestHistory {
-            incremental: full.clone(),
             full,
             incremental_start: if repaired { 0 } else { self.delta_start },
             previous_response_id: self.previous_response_id.clone().filter(|_| !repaired),
@@ -432,7 +456,6 @@ impl ManagedSessionState {
 #[derive(Clone)]
 pub struct RequestHistory {
     pub(crate) full: ResponseHistory,
-    pub(crate) incremental: ResponseHistory,
     pub(crate) incremental_start: usize,
     pub(crate) previous_response_id: Option<String>,
     pub(crate) repaired: bool,
@@ -455,13 +478,11 @@ impl RequestHistory {
     }
 
     pub fn push(&mut self, item: ResponseItem) {
-        self.full.push(item.clone());
-        self.incremental.push(item);
+        self.full.push(item);
     }
 
     pub fn replace_from(&mut self, start: usize, items: Vec<ResponseItem>, continued: bool) {
         self.full.replace_suffix(start, items);
-        self.incremental = self.full.clone();
         if !continued {
             self.incremental_start = 0;
             self.previous_response_id = None;
@@ -489,7 +510,6 @@ impl RequestHistory {
             context_window_tokens,
         );
         if rewritten > 0 {
-            self.incremental = self.full.clone();
             self.incremental_start = 0;
             self.previous_response_id = None;
         }
@@ -524,6 +544,8 @@ pub enum ManagedSessionStateError {
     MalformedToolCalls,
 
     MissingResponseId,
+
+    ContinuationOutsideHistory,
 }
 
 impl std::fmt::Display for ManagedSessionStateError {
@@ -535,6 +557,9 @@ impl std::fmt::Display for ManagedSessionStateError {
             }
             Self::MalformedToolCalls => formatter
                 .write_str("conversation history contains an unmatched or misordered tool call"),
+            Self::ContinuationOutsideHistory => {
+                formatter.write_str("a continuation starts past the end of the history")
+            }
             Self::MissingResponseId => {
                 formatter.write_str("completed response did not have a response ID")
             }

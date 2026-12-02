@@ -1,0 +1,291 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_sync::{Atom, OrdMap};
+
+use crate::store::{
+    ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Session, Tip, check,
+};
+use crate::wire::{Encoded, Hash};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Fault {
+    None,
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Meter {
+    pub appends: u64,
+    pub gate_bytes: u64,
+    pub chunk_rows: u64,
+    pub chunk_bytes: u64,
+    pub templates: u64,
+    pub template_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    pub gates: u64,
+    pub gate_bytes: u64,
+    pub chunks: u64,
+    pub chunk_bytes: u64,
+}
+
+#[derive(Clone)]
+struct Stored {
+    hash: Hash,
+    body: Arc<[u8]>,
+}
+
+#[derive(Clone, Default)]
+struct Memory {
+    heads: OrdMap<u64, Tip>,
+    gates: OrdMap<(u64, u64), Arc<[u8]>>,
+    chunks: OrdMap<(u64, u64, u32), Stored>,
+    templates: OrdMap<Hash, Arc<[u8]>>,
+    meter: Meter,
+}
+
+#[derive(Default)]
+pub struct MemoryGates {
+    memory: Atom<Memory>,
+    fault: AtomicU8,
+    read_gates: AtomicU64,
+    read_gate_bytes: AtomicU64,
+    read_chunks: AtomicU64,
+    read_chunk_bytes: AtomicU64,
+}
+
+impl MemoryGates {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fault_next(&self, fault: Fault) {
+        self.fault.store(fault as u8, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn meter(&self) -> Meter {
+        self.memory.read(|memory| memory.meter)
+    }
+
+    #[must_use]
+    pub fn reads(&self) -> Reads {
+        Reads {
+            gates: self.read_gates.load(Ordering::Relaxed),
+            gate_bytes: self.read_gate_bytes.load(Ordering::Relaxed),
+            chunks: self.read_chunks.load(Ordering::Relaxed),
+            chunk_bytes: self.read_chunk_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    #[must_use]
+    pub fn copied(&self) -> Self {
+        Self {
+            memory: Atom::new(self.memory.read(Clone::clone)),
+            ..Self::default()
+        }
+    }
+
+    fn take_fault(&self) -> Fault {
+        match self.fault.swap(Fault::None as u8, Ordering::SeqCst) {
+            byte if byte == Fault::Before as u8 => Fault::Before,
+            byte if byte == Fault::After as u8 => Fault::After,
+            _ => Fault::None,
+        }
+    }
+
+    fn claim_now(&self, session: &Session) -> Head {
+        self.memory.update(|memory| {
+            let tip = memory.heads.get(&session.key()).copied().unwrap_or(Tip {
+                head: Head::default(),
+                check: None,
+            });
+            let head = Head {
+                epoch: tip.head.epoch + 1,
+                ..tip.head
+            };
+            memory.heads.insert(
+                session.key(),
+                Tip {
+                    head,
+                    check: tip.check,
+                },
+            );
+            head
+        })
+    }
+
+    fn append_now(&self, session: &Session, head: Head, gate: &Encoded) -> Result<Head, GateError> {
+        let fault = self.take_fault();
+        if fault == Fault::Before {
+            return Err(GateError::Uncertain);
+        }
+        let seq = gate.header.seq;
+        let key = session.key();
+        let next = head.after(gate.header.kind, seq);
+        let committed = self.memory.modify(|memory| {
+            let Some(tip) = memory.heads.get(&key).copied() else {
+                return Err(GateError::Backend(StoreError::NotCommitted(
+                    "the session was never claimed".to_owned(),
+                )));
+            };
+            if tip.head.epoch != head.epoch || tip.head.last != head.last || seq != head.next() {
+                return Err(GateError::Fenced { head: tip.head });
+            }
+            if gate.header.epoch != head.epoch {
+                return Err(GateError::Fenced { head: tip.head });
+            }
+            memory
+                .gates
+                .insert((key, seq), Arc::from(gate.bytes.as_slice()));
+            for (ord, row) in gate.chunks.iter().enumerate() {
+                let ord = u32::try_from(ord).map_err(|_| {
+                    GateError::Backend(StoreError::Backend("too many chunk rows".to_owned()))
+                })?;
+                memory.chunks.insert(
+                    (key, seq, ord),
+                    Stored {
+                        hash: row.hash,
+                        body: Arc::from(row.body.as_slice()),
+                    },
+                );
+                memory.meter.chunk_rows += 1;
+                memory.meter.chunk_bytes += row.body.len() as u64;
+            }
+            memory.heads.insert(
+                key,
+                Tip {
+                    head: next,
+                    check: check(&gate.bytes),
+                },
+            );
+            memory.meter.appends += 1;
+            memory.meter.gate_bytes += gate.bytes.len() as u64;
+            Ok(next)
+        })?;
+        if fault == Fault::After {
+            return Err(GateError::Uncertain);
+        }
+        Ok(committed)
+    }
+
+    fn live_now(&self, session: &Session, sink: &mut dyn LiveSink) -> Result<Head, StoreError> {
+        let key = session.key();
+        let memory = self.memory.get();
+        let tip =
+            memory.heads.get(&key).copied().ok_or_else(|| {
+                StoreError::NotCommitted("the session was never claimed".to_owned())
+            })?;
+        sink.head(tip.head)?;
+        for ((_, seq), record) in memory
+            .gates
+            .range((key, tip.head.first())..=(key, tip.head.last))
+        {
+            self.read_gates.fetch_add(1, Ordering::Relaxed);
+            self.read_gate_bytes
+                .fetch_add(record.len() as u64, Ordering::Relaxed);
+            sink.gate(*seq, record)?;
+        }
+        Ok(tip.head)
+    }
+
+    fn chunks_now(
+        &self,
+        session: &Session,
+        keys: &[ChunkKey],
+        sink: &mut dyn ChunkSink,
+    ) -> Result<(), StoreError> {
+        let memory = self.memory.get();
+        for chunk in keys {
+            let stored = memory
+                .chunks
+                .get(&(session.key(), chunk.seq, chunk.ord))
+                .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
+            if stored.hash != chunk.hash {
+                return Err(StoreError::Backend(
+                    "a chunk row holds another hash".to_owned(),
+                ));
+            }
+            self.read_chunks.fetch_add(1, Ordering::Relaxed);
+            self.read_chunk_bytes
+                .fetch_add(stored.body.len() as u64, Ordering::Relaxed);
+            sink.chunk(*chunk, &stored.body)?;
+        }
+        Ok(())
+    }
+}
+
+impl GateStore for MemoryGates {
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move { Ok(self.claim_now(session)) })
+    }
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .memory
+                .read(|memory| memory.heads.get(&session.key()).copied()))
+        })
+    }
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move { self.append_now(session, head, gate) })
+    }
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        Box::pin(async move { self.live_now(session, sink) })
+    }
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move { self.chunks_now(session, keys, sink) })
+    }
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self
+                .memory
+                .read(|memory| memory.templates.get(digest).map(|body| body.to_vec())))
+        })
+    }
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.memory.update(|memory| {
+                if !memory.templates.contains_key(digest) {
+                    memory.templates.insert(*digest, Arc::from(body));
+                    memory.meter.templates += 1;
+                    memory.meter.template_bytes += body.len() as u64;
+                }
+            });
+            Ok(())
+        })
+    }
+}

@@ -40,7 +40,7 @@ use crate::{
 use crate::{
     model::run::{
         CompletedModelTurn, HistoryCheckpoint, ModelCheckpoint, ModelCompactOutcome, ModelRun,
-        ModelTurnOutcome, PreparedCheckpoint, TurnSteering, prepare_checkpoint,
+        ModelTurnOutcome, PreparedCheckpoint, TurnEnding, TurnSteering, prepare_checkpoint,
         prepare_history_checkpoint, prepare_resumed_checkpoint,
     },
     session::{CommittedSession, SessionResume},
@@ -87,6 +87,19 @@ impl InitialResume {
             },
             |checkpoint| Self::Exact(Box::new(checkpoint)),
         )
+    }
+
+    fn provided_by(self, provider_session_id: Arc<str>) -> Self {
+        match self {
+            Self::Exact(mut checkpoint) => {
+                checkpoint.adopt_provider_session(provider_session_id);
+                Self::Exact(checkpoint)
+            }
+            Self::History(mut resume) => {
+                resume.provider_session_id = provider_session_id;
+                Self::History(resume)
+            }
+        }
     }
 
     fn workspace(&self) -> &str {

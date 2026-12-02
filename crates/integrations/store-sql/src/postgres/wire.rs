@@ -1,16 +1,25 @@
 use crate::postgres::{DatabaseError, PgError};
-use nanocode_durability_core::SqlRow;
+use nanocode_durability_core::{SqlParam, SqlRow};
 use std::ops::Range;
 
 pub(super) const PROTOCOL_VERSION: i32 = 196_608;
 pub(super) const SSL_REQUEST: i32 = 80_877_103;
 const CANCEL_REQUEST: i32 = 80_877_102;
 pub(super) const TEXT_OID: u32 = 25;
+const INT8_OID: u32 = 20;
+const BYTEA_OID: u32 = 17;
+const BYTEA_ARRAY_OID: u32 = 1001;
+const ARRAY_DIMENSIONS: i32 = 1;
+const ARRAY_FIELDS: usize = 3;
+const DIMENSION_FIELDS: usize = 2;
+const ARRAY_LOWER_BOUND: i32 = 1;
+const ARRAY_WITHOUT_NULLS: i32 = 0;
 const MESSAGE_BYTES_MAX: usize = 0x3fff_ffff;
 const LENGTH_BYTES: usize = 4;
 const HEADER_BYTES: usize = 1 + LENGTH_BYTES;
 pub(super) const READ_BUFFER_BYTES: usize = 8192;
 const TEXT_FORMAT: i16 = 0;
+const BINARY_FORMAT: i16 = 1;
 const NULL_LENGTH: i32 = -1;
 
 pub(super) mod tag {
@@ -142,17 +151,103 @@ pub(super) fn parse(
     out: &mut Vec<u8>,
     name: &str,
     sql: &str,
-    parameters: usize,
+    types: impl ExactSizeIterator<Item = u32>,
 ) -> Result<(), PgError> {
     checked(sql)?;
-    let declared = count(parameters, "parameters")?;
+    let declared = count(types.len(), "parameters")?;
     frame(out, Some(tag::PARSE), |out| {
         cstr(out, name);
         cstr(out, sql);
         out.extend_from_slice(&declared.to_be_bytes());
-        for _ in 0..parameters {
-            out.extend_from_slice(&TEXT_OID.to_be_bytes());
+        for oid in types {
+            out.extend_from_slice(&oid.to_be_bytes());
         }
+    });
+    Ok(())
+}
+
+pub(super) const fn oid(param: &SqlParam<'_>) -> u32 {
+    match param {
+        SqlParam::Text(_) => TEXT_OID,
+        SqlParam::Int(_) => INT8_OID,
+        SqlParam::Bytes(_) => BYTEA_OID,
+        SqlParam::BytesArray(_) => BYTEA_ARRAY_OID,
+    }
+}
+
+const fn format(param: &SqlParam<'_>) -> i16 {
+    match param {
+        SqlParam::Text(_) => TEXT_FORMAT,
+        SqlParam::Int(_) | SqlParam::Bytes(_) | SqlParam::BytesArray(_) => BINARY_FORMAT,
+    }
+}
+
+fn encoded_length(param: &SqlParam<'_>) -> Result<i32, PgError> {
+    match param {
+        SqlParam::Text(text) => length(text.len()),
+        SqlParam::Int(_) => length(size_of::<i64>()),
+        SqlParam::Bytes(bytes) => length(bytes.len()),
+        SqlParam::BytesArray(values) => {
+            let fields = ARRAY_FIELDS + DIMENSION_FIELDS * usize::from(!values.is_empty());
+            length(values.iter().fold(fields * LENGTH_BYTES, |total, value| {
+                total.saturating_add(LENGTH_BYTES.saturating_add(value.len()))
+            }))
+        }
+    }
+}
+
+fn encode(out: &mut Vec<u8>, param: &SqlParam<'_>) {
+    match param {
+        SqlParam::Text(text) => out.extend_from_slice(text.as_bytes()),
+        SqlParam::Int(value) => out.extend_from_slice(&value.to_be_bytes()),
+        SqlParam::Bytes(bytes) => out.extend_from_slice(bytes),
+        SqlParam::BytesArray(values) => {
+            let dimensions = if values.is_empty() {
+                0
+            } else {
+                ARRAY_DIMENSIONS
+            };
+            out.extend_from_slice(&dimensions.to_be_bytes());
+            out.extend_from_slice(&ARRAY_WITHOUT_NULLS.to_be_bytes());
+            out.extend_from_slice(&BYTEA_OID.to_be_bytes());
+            if !values.is_empty() {
+                let elements = i32::try_from(values.len()).expect("checked by encoded_length");
+                out.extend_from_slice(&elements.to_be_bytes());
+                out.extend_from_slice(&ARRAY_LOWER_BOUND.to_be_bytes());
+            }
+            for value in *values {
+                let bytes = i32::try_from(value.len()).expect("checked by encoded_length");
+                out.extend_from_slice(&bytes.to_be_bytes());
+                out.extend_from_slice(value);
+            }
+        }
+    }
+}
+
+pub(super) fn bind_typed(
+    out: &mut Vec<u8>,
+    statement: &str,
+    parameters: &[SqlParam<'_>],
+) -> Result<(), PgError> {
+    let declared = count(parameters.len(), "parameters")?;
+    let lengths = parameters
+        .iter()
+        .map(encoded_length)
+        .collect::<Result<Vec<_>, _>>()?;
+    frame(out, Some(tag::BIND), |out| {
+        cstr(out, "");
+        cstr(out, statement);
+        out.extend_from_slice(&declared.to_be_bytes());
+        for parameter in parameters {
+            out.extend_from_slice(&format(parameter).to_be_bytes());
+        }
+        out.extend_from_slice(&declared.to_be_bytes());
+        for (parameter, bytes) in parameters.iter().zip(lengths) {
+            out.extend_from_slice(&bytes.to_be_bytes());
+            encode(out, parameter);
+        }
+        out.extend_from_slice(&1_i16.to_be_bytes());
+        out.extend_from_slice(&BINARY_FORMAT.to_be_bytes());
     });
     Ok(())
 }
@@ -324,6 +419,23 @@ impl<'a> Body<'a> {
             let value = std::str::from_utf8(self.take(bytes)?)
                 .map_err(|_| PgError::Protocol("a text column that is not UTF-8".to_owned()))?;
             row.push(Some(value.to_owned()));
+        }
+        Ok(row)
+    }
+
+    pub(super) fn columns(mut self) -> Result<Vec<Option<&'a [u8]>>, PgError> {
+        let columns = usize::try_from(self.i16()?)
+            .map_err(|_| PgError::Protocol("a data row with a negative column count".to_owned()))?;
+        let mut row = Vec::with_capacity(columns);
+        for _ in 0..columns {
+            let declared = self.i32()?;
+            if declared == NULL_LENGTH {
+                row.push(None);
+                continue;
+            }
+            let bytes = usize::try_from(declared)
+                .map_err(|_| PgError::Protocol(format!("a column of length {declared}")))?;
+            row.push(Some(self.take(bytes)?));
         }
         Ok(row)
     }

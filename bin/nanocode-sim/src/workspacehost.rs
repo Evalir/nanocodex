@@ -1,11 +1,21 @@
 use std::{
-    cell::Cell, collections::BTreeMap, future::Future, num::NonZeroUsize, ops::Range,
-    path::PathBuf, pin::Pin, process::ExitCode, rc::Rc, sync::Arc, time::Duration,
+    cell::Cell,
+    collections::BTreeMap,
+    future::Future,
+    num::NonZeroUsize,
+    ops::Range,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
 };
 
 use nanocode_code_mode::embedded::HandCalls;
 use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody};
 use nanocode_hands::{ChunkError, Chunks, HostFuture, Sha256Digest, Workspace as HandWorkspace};
+use nanocode_process_contracts::{ExecCommand, SessionEnvironment, ShellExecutor};
 use nanocode_shell::{
     Commands, FileSystem, HostInfo, Identity, Limits, Machine, MemFs, NoCommands,
 };
@@ -38,16 +48,18 @@ pub enum WorkspaceHostMutation {
     ExitIgnored,
     WriteSkipsParents,
     HandEnvironmentIgnored,
+    ShellEnvironmentDropped,
 }
 
 impl WorkspaceHostMutation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::None,
         Self::ReadTruncates,
         Self::RunsTwice,
         Self::ExitIgnored,
         Self::WriteSkipsParents,
         Self::HandEnvironmentIgnored,
+        Self::ShellEnvironmentDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -64,6 +76,7 @@ impl WorkspaceHostMutation {
             Self::ExitIgnored => "exit_ignored",
             Self::WriteSkipsParents => "write_skips_parents",
             Self::HandEnvironmentIgnored => "hand_environment_ignored",
+            Self::ShellEnvironmentDropped => "shell_environment_dropped",
         }
     }
 
@@ -84,6 +97,7 @@ impl WorkspaceHostMutation {
             Self::ExitIgnored => Rule::ExitIgnored,
             Self::WriteSkipsParents => Rule::WriteSkipsParents,
             Self::HandEnvironmentIgnored => Rule::None,
+            Self::ShellEnvironmentDropped => Rule::ShellEnvironmentDropped,
         }
     }
 
@@ -239,6 +253,7 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
         ..WorkspaceHostStats::default()
     };
     let mut digest = FNV_OFFSET;
+    crate::host::enter(seed, &crate::executor::Clock::new());
     let files = start(seed);
     let wrong = block_on(async {
         files.write(b"/w/.keep", b"").await.map_err(|error| format!("setup: {error}"))?;
@@ -286,6 +301,27 @@ fn simulate(seed: u64, mutation: WorkspaceHostMutation) -> WorkspaceHostOutcome 
         if reported.as_deref() != Some(expected.as_str()) {
             return Err(format!(
                 "hand_environment: a Bash call from session {SESSION} of root {ROOT_SESSION} on a shared hand saw {reported:?}, not {expected:?}"
+            ));
+        }
+        let shelled = ShellExecutor::execute(
+            &files,
+            ExecCommand::new(
+                ENVIRONMENT_SCRIPT.to_owned(),
+                None,
+                None,
+                Some(false),
+                false,
+                None,
+                None,
+            )
+            .with_session(SessionEnvironment::new(SESSION, ROOT_SESSION)),
+            Path::new(ROOT),
+        )
+        .await;
+        if shelled.output != expected {
+            return Err(format!(
+                "shell_environment: a shell command from session {SESSION} of root {ROOT_SESSION} on a shared hand saw {:?}, not {expected:?}",
+                shelled.output
             ));
         }
         digest = fnv(digest, expected.as_bytes());

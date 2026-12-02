@@ -5,7 +5,7 @@ pub(super) fn call_tool<'a>(
     state: &'a State,
     id: &'a str,
     name: &'a str,
-    input: &'a Value,
+    input: Value,
     handler: &'a Handler,
     events: &'a AgentEventPublisher,
     control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>),
@@ -19,7 +19,7 @@ pub(super) fn call_tool<'a>(
             event::ToolCall {
                 call_id: id,
                 tool: name,
-                arguments: std::borrow::Cow::Borrowed(input),
+                arguments: std::borrow::Cow::Borrowed(&input),
                 model_call_index: index,
                 parent_call_id: None,
                 truncated: None,
@@ -57,7 +57,7 @@ pub(super) fn call_tool<'a>(
             let stopper = sender.clone();
             let mut invocation = invocation;
             invocation.progress = Some(ClaudeToolProgress(sender));
-            let mut call = handler(input.clone(), invocation);
+            let mut call = handler(input, invocation);
             let outcome = loop {
                 nanocode_sync::select! {
                     Some(update) = updates.recv() => live.publish(update),
@@ -125,7 +125,7 @@ pub(super) fn call_tool<'a>(
                 }
             }
         } else {
-            handler(input.clone(), invocation).await
+            handler(input, invocation).await
         };
         let (mut content, mut is_error, metadata, structured_result) = match outcome {
             Ok(reply) => (
@@ -503,25 +503,20 @@ pub(super) fn summarize_locked<'a>(
         state.kept.set(None);
         state.kept_changed.notify_waiters();
         let replaced = std::mem::replace(&mut context.messages, kept);
-        let dropped = replaced.len().saturating_sub(retained_count);
-        context.compacted.extend(
-            replaced
-                .into_iter()
-                .take(dropped)
-                .filter(|message| !summary_message(message)),
-        );
-        context.previous_message_id = Some(response.id);
+        if state.archives_compacted() {
+            let dropped = replaced.len().saturating_sub(retained_count);
+            context.compacted.extend(
+                replaced
+                    .into_iter()
+                    .take(dropped)
+                    .filter(|message| !summary_message(message)),
+            );
+        } else {
+            context.admitted_tool_ids = context.admitted_tool_ids.listed(&context.messages);
+        }
+        context.previous_message_id = Some(response.id.clone());
         context.summary = continued;
         context.recovery_notices.drain(..summarized_notices);
-
-        let packed = json!({
-            "system": cursor.template.system,
-            "tools": tools,
-            "messages": context.packed_messages(),
-        });
-        context.active_context_tokens = estimate_text_tokens(&packed.to_string());
-        context.auto_compaction_suppressed = true;
-
         context.rapid_compactions = match mode {
             CompactionMode::Automatic if context.rounds_since_compaction < 3 => {
                 context.rapid_compactions.saturating_add(1)
@@ -530,6 +525,22 @@ pub(super) fn summarize_locked<'a>(
             CompactionMode::Manual => 0,
         };
         context.rounds_since_compaction = 0;
+        state
+            .fact_compacted(
+                cursor.operation.as_deref().unwrap_or_default(),
+                &response,
+                &context.packed_messages(),
+                (context.container.as_deref(), context.rapid_compactions),
+            )
+            .await?;
+
+        let packed = json!({
+            "system": cursor.template.system,
+            "tools": tools,
+            "messages": context.packed_messages(),
+        });
+        context.active_context_tokens = estimate_text_tokens(&packed.to_string());
+        context.auto_compaction_suppressed = true;
         let outcome = state
             .lifecycle(
                 cursor,

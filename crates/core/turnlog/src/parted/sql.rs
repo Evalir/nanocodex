@@ -231,6 +231,11 @@ async fn send_notify<H: Sql + ?Sized>(host: &H, payloads: &str) {
 }
 
 impl<H: Sql + ?Sized> SqlParts<H> {
+    pub const SCHEMA: nanocode_durability_core::Schema = nanocode_durability_core::Schema {
+        component: "plog",
+        migrations: &MIGRATIONS,
+    };
+
     /// Postgres notifies CHANNEL after every commit (see notifier); with_notify(false) turns it off.
     pub fn new(host: Arc<H>) -> Self {
         Self {

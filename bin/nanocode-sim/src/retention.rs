@@ -39,10 +39,12 @@ pub enum RetentionMutation {
     RunsUnmerged,
     MergeDrops,
     BlobsUnpaged,
+    ColdArchiveIndexed,
+    TurnReadsDropped,
 }
 
 impl RetentionMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::None,
         Self::SkipsDrop,
         Self::DropsRetired,
@@ -51,6 +53,8 @@ impl RetentionMutation {
         Self::RunsUnmerged,
         Self::MergeDrops,
         Self::BlobsUnpaged,
+        Self::ColdArchiveIndexed,
+        Self::TurnReadsDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -69,6 +73,8 @@ impl RetentionMutation {
             Self::RunsUnmerged => "paged_root_runs_unmerged",
             Self::MergeDrops => "paged_root_merge_drops",
             Self::BlobsUnpaged => "paged_blobs_unpaged",
+            Self::ColdArchiveIndexed => "cold_archive_indexed",
+            Self::TurnReadsDropped => "turn_reads_dropped",
         }
     }
 
@@ -90,6 +96,8 @@ impl RetentionMutation {
             Self::RunsUnmerged => Rule::RetiredRunsUnmerged,
             Self::MergeDrops => Rule::RetiredMergeDrops,
             Self::BlobsUnpaged => Rule::BlobsUnpaged,
+            Self::ColdArchiveIndexed => Rule::ColdArchiveIndexed,
+            Self::TurnReadsDropped => Rule::TurnReadsDropped,
         }
     }
 }
@@ -107,6 +115,8 @@ pub struct RetentionStats {
     pub bytes_warm: u64,
     pub bytes_end: u64,
     pub retired_end: u64,
+    pub fetches_early: u64,
+    pub fetches_late: u64,
 }
 
 impl RetentionStats {
@@ -126,6 +136,8 @@ impl RetentionStats {
         self.bytes_warm += other.bytes_warm;
         self.bytes_end += other.bytes_end;
         self.retired_end += other.retired_end;
+        self.fetches_early += other.fetches_early;
+        self.fetches_late += other.fetches_late;
     }
 }
 
@@ -186,6 +198,11 @@ fn admit(log: &TurnLog, turn: &Turn) -> Result<(), String> {
     let step = turn.step;
     ready(log.write(move |writing| {
         Box::pin(async move {
+            if let Some(retired) = writing.retired(&id).await? {
+                return Err(StoreError::NotCommitted(format!(
+                    "new turn {id} is already retired as {retired:?}"
+                )));
+            }
             let first = writing.next_event();
             fact(
                 writing,
@@ -353,6 +370,14 @@ fn stored(host: &Arc<dyn LogHost>) -> Result<Stored, String> {
             && records.iter().all(|record| {
                 matches!(record, Record::Stored { key, .. } if key.starts_with(RETIRED_PAGE_PREFIX))
                     || matches!(record, Record::Host { key, .. } if key == RETIRED_RUN_KEY)
+                    || matches!(
+                        record,
+                        Record::Owner { .. }
+                            | Record::Index { .. }
+                            | Record::Groups { .. }
+                            | Record::Interior { .. }
+                            | Record::Leaf { .. }
+                    )
             })
         {
             paged += 1;
@@ -518,8 +543,15 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
             shared: (step % SHARED_EVERY == 0).then(|| shared_value.clone()),
             step,
         };
+        let fetches = log_sim::fetches();
         admit(&log, &turn)?;
         finish(&log, &turn)?;
+        let fetched = log_sim::fetches() - fetches;
+        if (WARMUP..2 * WARMUP).contains(&step) {
+            stats.fetches_early += fetched;
+        } else if step >= TURNS - WARMUP {
+            stats.fetches_late += fetched;
+        }
         finished.push(id);
         stats.turns += 1;
         if rng.chance(REOPEN_PPM) {
@@ -570,6 +602,15 @@ fn run(seed: u64, stats: &mut RetentionStats, digest: &mut u64) -> Result<(), St
                 "after {step} turns the log holds {rows} rows and {plain} bytes besides the retired turns, more than {ROWS_SLACK} x the {rows_warm} rows and {plain_warm} bytes it held by turn {WARMUP} with retention {retain}"
             ));
         }
+    }
+    let retired = ready(log.read(|fold| fold.retired_turns()));
+    let runs = 1 + u64::from(retired.max(1).ilog2());
+    let allowed = ROWS_SLACK * runs;
+    if stats.fetches_late > allowed {
+        return Err(format!(
+            "the last {WARMUP} turns read {} row ranges from the host, more than {ROWS_SLACK} x the {runs} retired runs: a turn reads again rows the turn before read",
+            stats.fetches_late
+        ));
     }
     let live = check(&log, &finished, retain, stats)?;
     let interned = ready(log.read(|fold| fold.values().digests().to_vec()));

@@ -12,7 +12,7 @@ mod chains;
 mod purge;
 mod rows_copy;
 mod rows_share;
-mod rows_tail;
+pub(crate) mod rows_tail;
 
 const STATES: usize = 3;
 const OWNERS_MIN: u64 = 3;

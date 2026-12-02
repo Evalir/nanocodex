@@ -26,6 +26,7 @@
 | `nanocode-hedge` | Hedged first-byte request policy and the primary-versus-hedge race |
 | `nanocode-agent-core` | Agent lifecycle, handles and session contracts |
 | `nanocode-durability-core` | `StateStore`, content-addressed payloads, the deterministic state machine, `SqlStore`, `RowStore`, `StagedStore`, `BlobStore` |
+| `nanocode-gatelog` | Minimum write set durability (unreleased, opt-in for new sessions): gate records, content-addressed chunks, the live context index, the gate writer rules and the `GateStore` contract |
 | `nanocode-workspace-fs` | A versioned virtual workspace: a manifest of content-addressed files changed all-or-nothing under caller caps, its stores, and the shell filesystem over it |
 | `nanocode-tool-contracts`, `nanocode-tool-provider` | Tool invocation traits and dynamic tool providers |
 | `nanocode-tools`, `nanocode-tools-macros` | The `#[tool]` macro and the crate its expansion names |
@@ -51,6 +52,7 @@
 | `nanocode-code-mode-engine` | The QuickJS cell worker pool (native) and stepped execution (WASM) |
 | `nanocode-workspace` | A workspace without a machine: the psh shell and file host interfaces over an embedder's filesystem, owned by one worker |
 | `nanocode-durability` | Session drivers, the `SessionStore` catalog, `SharedStore`, `MemoryStore`, branches, the record cache |
+| `nanocode-gates` | Minimum write set sessions (unreleased, opt-in for new sessions): one writer per session over a `GateStore`, uncertain-append resolution, fencing, reconciliation of open effects, compaction with a caller-set dedupe window |
 | `nanocode-tool-host` | The `Tools` builder, tool selection, admission, `FunctionTool`, description pins |
 | `nanocode-hands` | Per-call Code Mode targets (workspace, hosted, pool, native, mac), the `HandHost` contract, lazy start and idle release, sha-checked atomic copies |
 | `nanocode-live` | Live views over a partitioned log: one follower and one fold per view instance per node, diffs encoded once per access level and shared by every subscribed socket |

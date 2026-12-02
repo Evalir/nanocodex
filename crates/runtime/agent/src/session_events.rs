@@ -279,7 +279,7 @@ impl Open {
         ) else {
             return;
         };
-        delta.payload = Arc::from(raw);
+        delta.payload = raw.into();
     }
 }
 

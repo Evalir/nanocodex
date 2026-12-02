@@ -1,0 +1,390 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use nanocode_durability_core::StoreError;
+
+use crate::content::{At, ContentIndex};
+use crate::store::{ChunkKey, Head, LiveSink};
+use crate::wire::{
+    Block, ClientId, Content, Decoded, Entry, Hash, Header, Kind, WireError, decode,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveEntry {
+    pub at: At,
+    pub turn: u64,
+    pub entry: Entry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateMeta {
+    pub seq: u64,
+    pub kind: Kind,
+    pub epoch: u64,
+    pub turn: u64,
+    pub compressed: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveError {
+    Wire(WireError),
+    Gap { expected: u64, got: u64 },
+    Dangling { seq: u64, entry: u64 },
+    Unplaced(Hash),
+    Head { head: Head, last: u64 },
+}
+
+impl fmt::Display for LiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wire(error) => write!(f, "{error}"),
+            Self::Gap { expected, got } => {
+                write!(f, "gate {got} arrived where {expected} was next")
+            }
+            Self::Dangling { seq, entry } => {
+                write!(
+                    f,
+                    "a reference names entry {entry} of gate {seq}, outside the live context"
+                )
+            }
+            Self::Unplaced(_) => {
+                f.write_str("a chunk reference has no chunk row in the live context")
+            }
+            Self::Head { head, last } => {
+                write!(
+                    f,
+                    "the head ends at {} but the live gates end at {last}",
+                    head.last
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LiveError {}
+
+impl From<WireError> for LiveError {
+    fn from(error: WireError) -> Self {
+        Self::Wire(error)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveContext {
+    head: Head,
+    gates: Vec<GateMeta>,
+    entries: Vec<LiveEntry>,
+    index: ContentIndex,
+    chunks: HashMap<Hash, ChunkKey>,
+    seen: HashSet<ClientId>,
+    template: Option<Hash>,
+    resident: usize,
+}
+
+impl LiveContext {
+    #[must_use]
+    pub fn new(head: Head) -> Self {
+        Self {
+            head,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub const fn head(&self) -> Head {
+        self.head
+    }
+
+    pub const fn claimed(&mut self, head: Head) {
+        self.head = head;
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[LiveEntry] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn gates(&self) -> &[GateMeta] {
+        &self.gates
+    }
+
+    #[must_use]
+    pub fn seen(&self, id: &ClientId) -> bool {
+        self.seen.contains(id)
+    }
+
+    #[must_use]
+    pub fn seen_ids(&self) -> Vec<ClientId> {
+        let mut ids: Vec<ClientId> = self.seen.iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[must_use]
+    pub const fn template(&self) -> Option<Hash> {
+        self.template
+    }
+
+    #[must_use]
+    pub fn chunk(&self, hash: &Hash) -> Option<ChunkKey> {
+        self.chunks.get(hash).copied()
+    }
+
+    #[must_use]
+    pub fn compressed(&self, seq: u64) -> Option<u64> {
+        self.gates
+            .iter()
+            .find(|gate| gate.seq == seq)
+            .and_then(|gate| gate.compressed)
+    }
+
+    pub const fn index(&mut self) -> &mut ContentIndex {
+        &mut self.index
+    }
+
+    #[must_use]
+    pub fn resident(&self) -> usize {
+        self.resident + self.index.index_bytes()
+    }
+
+    #[must_use]
+    pub fn entry(&self, seq: u64, entry: u64) -> Option<&LiveEntry> {
+        self.entries
+            .iter()
+            .find(|live| live.at.seq == seq && live.at.entry == entry)
+    }
+
+    #[must_use]
+    pub fn resolve<'a>(&'a self, content: &'a Content) -> &'a Content {
+        match content {
+            Content::Same { seq, entry } => self
+                .entry(*seq, *entry)
+                .and_then(|live| live.entry.content())
+                .unwrap_or(content),
+            _ => content,
+        }
+    }
+
+    #[must_use]
+    pub fn open_calls(&self) -> Vec<(u64, u64, u64)> {
+        let Some(open) = self.gates.last().filter(|gate| gate.kind != Kind::Reply) else {
+            return Vec::new();
+        };
+        let turn = open.turn;
+        let mut calls = Vec::new();
+        let mut done = HashSet::new();
+        let mut effect = None;
+        for gate in self.gates.iter().filter(|gate| gate.turn == turn) {
+            if gate.kind == Kind::Effect {
+                effect = Some(gate.seq);
+            }
+        }
+        let Some(effect) = effect else {
+            return Vec::new();
+        };
+        for live in self.entries.iter().filter(|live| live.turn == turn) {
+            match &live.entry {
+                Entry::Output { call, blocks } if live.at.seq <= effect => {
+                    for (block, kind) in blocks.iter().enumerate() {
+                        if matches!(kind, Block::ToolUse { .. }) {
+                            calls.push((effect, *call, block as u64));
+                        }
+                    }
+                }
+                Entry::Result { call, block, .. } => {
+                    done.insert((*call, *block));
+                }
+                _ => {}
+            }
+        }
+        calls.retain(|(_, call, block)| !done.contains(&(*call, *block)));
+        calls
+    }
+
+    fn reset(&mut self) {
+        self.gates.clear();
+        self.entries.clear();
+        self.index = ContentIndex::default();
+        self.chunks.clear();
+        self.seen.clear();
+        self.template = None;
+        self.resident = 0;
+    }
+
+    pub fn apply(&mut self, decoded: Decoded) -> Result<(), LiveError> {
+        let Decoded {
+            header,
+            entries,
+            compressed,
+            ..
+        } = decoded;
+        let Header {
+            kind,
+            epoch,
+            seq,
+            turn,
+        } = header;
+        let expected = match self.gates.last() {
+            Some(gate) => gate.seq + 1,
+            None if self.head.last == 0 => 1,
+            None => self.head.first(),
+        };
+        if seq != expected {
+            return Err(LiveError::Gap { expected, got: seq });
+        }
+        if kind == Kind::Compaction {
+            self.reset();
+        }
+        let mut ord = 0_u32;
+        for (index, entry) in entries.into_iter().enumerate() {
+            let at = At {
+                seq,
+                entry: index as u64,
+            };
+            for content in contents(&entry) {
+                self.check(content, at, &mut ord)?;
+                self.index.record(content, at);
+                if let Content::Inline(bytes) = content {
+                    self.resident += bytes.len();
+                }
+            }
+            match &entry {
+                Entry::Input { id, .. } => {
+                    self.seen.insert(*id);
+                }
+                Entry::Seen(ids) => self.seen.extend(ids.iter().map(|(_, id)| *id)),
+                Entry::Template(digest) => self.template = Some(*digest),
+                _ => {}
+            }
+            self.entries.push(LiveEntry { at, turn, entry });
+        }
+        self.gates.push(GateMeta {
+            seq,
+            kind,
+            epoch,
+            turn,
+            compressed,
+        });
+        self.head = Head {
+            epoch: self.head.epoch.max(epoch),
+            last: seq,
+            root: if kind == Kind::Compaction {
+                seq
+            } else {
+                self.head.root
+            },
+        };
+        Ok(())
+    }
+
+    fn check(&mut self, content: &Content, at: At, ord: &mut u32) -> Result<(), LiveError> {
+        match content {
+            Content::Same { seq, entry } => {
+                let earlier = At {
+                    seq: *seq,
+                    entry: *entry,
+                };
+                if earlier.seq > at.seq || (earlier.seq == at.seq && earlier.entry >= at.entry) {
+                    return Err(LiveError::Dangling {
+                        seq: *seq,
+                        entry: *entry,
+                    });
+                }
+                let known = self.entry(*seq, *entry).is_some_and(|live| {
+                    live.entry
+                        .content()
+                        .is_some_and(|content| matches!(content, Content::Inline(_)))
+                });
+                if !known {
+                    return Err(LiveError::Dangling {
+                        seq: *seq,
+                        entry: *entry,
+                    });
+                }
+            }
+            Content::Chunks { chunks, .. } => {
+                for chunk in chunks {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        self.chunks.entry(chunk.hash)
+                    {
+                        slot.insert(ChunkKey {
+                            seq: at.seq,
+                            ord: *ord,
+                            hash: chunk.hash,
+                        });
+                        *ord += 1;
+                    }
+                }
+            }
+            Content::Inline(_) | Content::Workspace { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+fn contents(entry: &Entry) -> impl Iterator<Item = &Content> {
+    entry.content().into_iter()
+}
+
+pub struct Resume {
+    session_key: u64,
+    live: Option<LiveContext>,
+    failed: Option<LiveError>,
+    read: u64,
+}
+
+impl Resume {
+    #[must_use]
+    pub const fn new(session_key: u64) -> Self {
+        Self {
+            session_key,
+            live: None,
+            failed: None,
+            read: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn read(&self) -> u64 {
+        self.read
+    }
+
+    pub fn finish(self, head: Head) -> Result<LiveContext, LiveError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let mut live = self.live.unwrap_or_else(|| LiveContext::new(head));
+        let last = live.gates.last().map_or(0, |gate| gate.seq);
+        if last != head.last {
+            return Err(LiveError::Head { head, last });
+        }
+        live.head = head;
+        Ok(live)
+    }
+}
+
+impl LiveSink for Resume {
+    fn head(&mut self, head: Head) -> Result<(), StoreError> {
+        self.live = Some(LiveContext::new(head));
+        Ok(())
+    }
+
+    fn gate(&mut self, _seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        self.read += record.len() as u64;
+        let Some(live) = self.live.as_mut() else {
+            return Err(StoreError::Backend(
+                "a gate arrived before the head".to_owned(),
+            ));
+        };
+        let applied = decode(self.session_key, record)
+            .map_err(LiveError::from)
+            .and_then(|decoded| live.apply(decoded));
+        if let Err(error) = applied {
+            let text = error.to_string();
+            self.failed = Some(error);
+            return Err(StoreError::Backend(text));
+        }
+        Ok(())
+    }
+}

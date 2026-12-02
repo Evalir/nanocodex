@@ -198,7 +198,7 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub struct StoreRecord {
     pub key: String,
 
-    pub value: Arc<str>,
+    pub value: crate::Text,
 }
 
 pub struct StoreReplacement {
@@ -626,6 +626,12 @@ pub trait StateStore: MaybeSend {
     fn facts(&self) -> Option<Arc<dyn crate::FactLogs>> {
         None
     }
+
+    fn facts_only(&self) -> bool {
+        false
+    }
+
+    fn payload_kept(&mut self, _state_id: &str) {}
 
     fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
         None

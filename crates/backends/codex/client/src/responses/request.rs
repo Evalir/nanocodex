@@ -1,10 +1,10 @@
 use std::{borrow::Cow, sync::Arc};
 
-use serde::{Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::{ContentItem, FunctionOutputBody, FunctionOutputContent, ResponseItem, ToolDefinition};
-use crate::client::{ModelConfig, Thinking, pricing::ServiceTier, responses::StrictJsonSchema};
+use crate::client::{ModelConfig, Thinking, pricing::ServiceTier};
 
 mod plan;
 
@@ -71,6 +71,10 @@ pub fn shared_prefix_records(prefix: &Arc<[ResponseItem]>) -> Option<Box<[Arc<st
         .collect()
 }
 
+fn turn_id(thread_id: &str, logical_turn: u64) -> String {
+    format!("{thread_id}:{logical_turn}")
+}
+
 #[derive(Clone)]
 pub struct RequestProfile {
     session_id: String,
@@ -123,7 +127,12 @@ impl RequestProfile {
 
     #[must_use]
     pub fn turn_id(&self) -> String {
-        format!("{}:{}", self.thread_id(), self.logical_turn)
+        turn_id(self.thread_id(), self.logical_turn)
+    }
+
+    #[must_use]
+    pub const fn logical_turn(&self) -> u64 {
+        self.logical_turn
     }
 
     #[must_use]
@@ -564,6 +573,12 @@ impl<'a> Iterator for ResponseHistoryRevIter<'a> {
 impl ExactSizeIterator for ResponseHistoryRevIter<'_> {}
 
 #[derive(Clone, Copy)]
+pub(crate) struct Continuation<'a> {
+    pub(crate) previous_response_id: &'a str,
+    pub(crate) sent: usize,
+}
+
+#[derive(Clone, Copy)]
 pub struct ResponsesInput<'a> {
     first: &'a [ResponseItem],
     second: &'a [ResponseItem],
@@ -616,6 +631,27 @@ impl<'a> ResponsesInput<'a> {
             history: Some(history),
             history_start,
             tail,
+        }
+    }
+
+    #[must_use]
+    pub fn after(self, sent: usize) -> Self {
+        let first = sent.min(self.first.len());
+        let second = (sent - first).min(self.second.len());
+        Self {
+            first: self
+                .first
+                .get(first..)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&[]),
+            second: self
+                .second
+                .get(second..)
+                .filter(|rest| !rest.is_empty())
+                .unwrap_or(&[]),
+            history: self.history,
+            history_start: self.history_start + (sent - first - second),
+            tail: self.tail,
         }
     }
 
@@ -987,19 +1023,205 @@ fn sorted(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RenderTemplate {
+    websocket: bool,
+    model: String,
+    reasoning_mode: Option<String>,
+    effort: String,
+    summary: Option<String>,
+    lite: bool,
+    store: bool,
+    max_output_tokens: Option<u64>,
+    prompt_cache_key: String,
+    verbosity: Option<String>,
+    format: Option<Box<RawValue>>,
+    service_tier: Option<String>,
+    session_id: String,
+    thread_id: String,
+    reasoning_effort: String,
+    access_programs: Option<Box<RawValue>>,
+    provider: Option<Box<RawValue>>,
+    provider_options: Option<Box<RawValue>>,
+    reasoning_effort_updates: bool,
+    custom_tools_as_functions: bool,
+    strip_image_detail: bool,
+}
+
+impl RenderTemplate {
+    #[must_use]
+    pub fn prompt_cache_key(&self) -> &str {
+        &self.prompt_cache_key
+    }
+
+    #[must_use]
+    pub const fn stores(&self) -> bool {
+        self.store
+    }
+
+    pub fn resolve(
+        config: &ModelConfig,
+        model: crate::client::Model,
+        thinking: Thinking,
+        service_tier: impl Into<ServiceTier>,
+        profile: &RequestProfile,
+    ) -> Result<Self, serde_json::Error> {
+        Self::new(
+            config,
+            CreatePolicy::new(
+                config.responses_transport,
+                model,
+                thinking,
+                service_tier.into(),
+            ),
+            profile,
+        )
+    }
+
+    fn new(
+        config: &ModelConfig,
+        policy: CreatePolicy,
+        profile: &RequestProfile,
+    ) -> Result<Self, serde_json::Error> {
+        let retained = profile.retained_config.as_ref();
+        let model = retained.map_or_else(
+            || config.wire_model_id(policy.model),
+            |retained| {
+                crate::client::openai::prefixed_model_id(
+                    retained.model_id_prefix.as_deref(),
+                    policy.model,
+                )
+            },
+        );
+        let reasoning_mode =
+            retained.map_or(config.reasoning_mode, |retained| retained.reasoning_mode);
+        Ok(Self {
+            websocket: matches!(
+                policy.transport,
+                crate::client::ResponsesTransport::WebSocket
+            ),
+            model: model.into_owned(),
+            reasoning_mode: policy
+                .model
+                .supports_reasoning_mode(reasoning_mode)
+                .then(|| reasoning_mode.request_value())
+                .flatten()
+                .map(str::to_owned),
+            effort: policy.model.wire_thinking(policy.thinking).as_str().to_owned(),
+            summary: policy
+                .model
+                .requests_reasoning_summary()
+                .then(|| "auto".to_owned()),
+            lite: policy.model.uses_responses_lite(),
+            store: retained.map_or(config.store_responses, |retained| retained.store_responses),
+            max_output_tokens: config.max_output_tokens,
+            prompt_cache_key: profile.prompt_cache_key().to_owned(),
+            verbosity: policy
+                .model
+                .supports_verbosity()
+                .then(|| "low".to_owned()),
+            format: config
+                .strict_json_schema
+                .as_ref()
+                .map(to_raw_value)
+                .transpose()?,
+            service_tier: policy
+                .service_tier
+                .request_value(policy.model)
+                .map(str::to_owned),
+            session_id: profile.session_id().to_owned(),
+            thread_id: profile.thread_id().to_owned(),
+            reasoning_effort: policy.thinking.as_str().to_owned(),
+            access_programs: config
+                .cyber_access_program_for(policy.model)
+                .map(|cyber| to_raw_value(&AccessPrograms { cyber }))
+                .transpose()?,
+            provider: config
+                .responses_gateway
+                .as_deref()
+                .and_then(crate::client::transport::ResponsesGateway::openrouter_provider)
+                .map(to_raw_value)
+                .transpose()?,
+            provider_options: config
+                .responses_gateway
+                .as_deref()
+                .and_then(crate::client::transport::ResponsesGateway::vercel_provider_options)
+                .map(|options| to_raw_value(&options))
+                .transpose()?,
+            reasoning_effort_updates: policy.model.supports_reasoning_effort_updates()
+                && retained.map_or(config.model_id_prefix.is_none(), |retained| {
+                    retained.model_id_prefix.is_none()
+                }),
+            custom_tools_as_functions: config
+                .responses_gateway
+                .as_deref()
+                .is_some_and(|gateway| gateway.sends_custom_tools_as_functions(policy.model)),
+            strip_image_detail: matches!(
+                policy.model,
+                crate::client::Model::Sol62
+                    | crate::client::Model::Sol
+                    | crate::client::Model::Terra
+                    | crate::client::Model::Luna
+                    | crate::client::Model::Astra62
+                    | crate::client::Model::Astra
+                    | crate::client::Model::DaybreakBlue
+            ),
+        })
+    }
+
+    pub fn render(
+        &self,
+        canonical: ResponsesInput<'_>,
+        continuation: Option<(&str, usize)>,
+        logical_turn: u64,
+    ) -> Result<String, serde_json::Error> {
+        let wire = plan::WireMemo::default();
+        ResponseCreate::from_template(
+            Cow::Borrowed(self),
+            canonical,
+            continuation
+                .filter(|_| self.store)
+                .map(|(previous_response_id, sent)| Continuation {
+                    previous_response_id,
+                    sent,
+                }),
+            None,
+            turn_id(&self.thread_id, logical_turn),
+            None,
+            false,
+            &wire,
+            None,
+        )
+        .encode()
+    }
+}
+
 pub(crate) struct ResponseCreate<'a> {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<&'static str>,
-    model: Cow<'static, str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    template: Cow<'a, RenderTemplate>,
     previous_response_id: Option<&'a str>,
     input: RequestInput<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Box<RawValue>>,
+    parallel_tool_calls: bool,
+    generate: Option<bool>,
+    turn_id: String,
+    turn_state: Option<&'a str>,
+    hedge: bool,
+    wire: &'a plan::WireMemo,
+}
+
+#[derive(Serialize)]
+struct WireCreate<'a> {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<&'a str>,
+    input: &'a RequestInput<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a RawValue>,
     tool_choice: &'static str,
     parallel_tool_calls: bool,
-    reasoning: ReasoningControls,
+    reasoning: ReasoningControls<'a>,
     store: bool,
     stream: bool,
     include: [&'static str; 1],
@@ -1009,23 +1231,83 @@ pub(crate) struct ResponseCreate<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<TextControls<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    service_tier: Option<&'static str>,
+    service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generate: Option<bool>,
     client_metadata: ClientMetadata<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    access_programs: Option<AccessPrograms>,
+    access_programs: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<&'a serde_json::Value>,
+    provider: Option<&'a RawValue>,
     #[serde(rename = "providerOptions", skip_serializing_if = "Option::is_none")]
-    provider_options: Option<crate::client::transport::gateway::VercelProviderOptions<'a>>,
-    #[serde(skip)]
-    wire: &'a plan::WireMemo,
+    provider_options: Option<&'a RawValue>,
+}
+
+impl Serialize for ResponseCreate<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let template = &*self.template;
+        WireCreate {
+            kind: template.websocket.then_some("response.create"),
+            model: &template.model,
+            previous_response_id: self.previous_response_id,
+            input: &self.input,
+            tools: self.tools.as_deref(),
+            tool_choice: "auto",
+            parallel_tool_calls: self.parallel_tool_calls,
+            reasoning: ReasoningControls {
+                mode: template.reasoning_mode.as_deref(),
+                effort: &template.effort,
+                summary: template.summary.as_deref(),
+                context: template.lite.then_some("all_turns"),
+            },
+            store: template.store,
+            stream: true,
+            include: ["reasoning.encrypted_content"],
+            max_output_tokens: template.max_output_tokens,
+            prompt_cache_key: &template.prompt_cache_key,
+            text: TextControls {
+                verbosity: template.verbosity.as_deref(),
+                format: template.format.as_deref(),
+            }
+            .present(),
+            service_tier: template.service_tier.as_deref(),
+            generate: self.generate,
+            client_metadata: ClientMetadata {
+                session_id: &template.session_id,
+                thread_id: &template.thread_id,
+                responses_lite: template.websocket.then_some("true"),
+                turn_state: template.websocket.then_some(self.turn_state).flatten(),
+                turn_metadata: Some(SerializedTurnMetadata(TurnMetadata {
+                    session_id: &template.session_id,
+                    thread_id: &template.thread_id,
+                    turn_id: &self.turn_id,
+                    request_kind: if self.generate == Some(false) {
+                        "prewarm"
+                    } else {
+                        "turn"
+                    },
+                    model: &template.model,
+                    reasoning_effort: &template.reasoning_effort,
+                })),
+                hedge: self.hedge.then_some("1"),
+            },
+            access_programs: template.access_programs.as_deref(),
+            provider: template.provider.as_deref(),
+            provider_options: template.provider_options.as_deref(),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl<'a> ResponseCreate<'a> {
     pub(crate) const fn responses_lite(&self) -> bool {
-        self.reasoning.context.is_some()
+        match &self.template {
+            Cow::Borrowed(template) => template.lite,
+            Cow::Owned(template) => template.lite,
+        }
     }
 
     pub(crate) fn plan(&self) -> Result<Option<RequestPlan>, serde_json::Error> {
@@ -1054,7 +1336,6 @@ impl<'a> ResponseCreate<'a> {
         String::from_utf8(json).map_err(<serde_json::Error as serde::ser::Error>::custom)
     }
 
-    #[must_use]
     pub(crate) fn warmup(
         config: &'a ModelConfig,
         model: crate::client::Model,
@@ -1062,7 +1343,7 @@ impl<'a> ResponseCreate<'a> {
         service_tier: ServiceTier,
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
-    ) -> Self {
+    ) -> Result<Self, serde_json::Error> {
         Self::new(
             config,
             CreatePolicy::new(config.responses_transport, model, thinking, service_tier),
@@ -1074,19 +1355,19 @@ impl<'a> ResponseCreate<'a> {
         )
     }
 
-    pub(crate) fn generation_with_policy(
+    pub(crate) fn render(
         config: &'a ModelConfig,
         policy: CreatePolicy,
-        input: ResponsesInput<'a>,
-        previous_response_id: Option<&'a str>,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
-    ) -> Self {
+    ) -> Result<Self, serde_json::Error> {
         Self::new(
             config,
             policy,
-            input,
-            previous_response_id,
+            canonical,
+            continuation,
             None,
             profile,
             turn_state,
@@ -1102,120 +1383,69 @@ impl<'a> ResponseCreate<'a> {
     fn new(
         config: &'a ModelConfig,
         policy: CreatePolicy,
-        input: ResponsesInput<'a>,
-        previous_response_id: Option<&'a str>,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
         generate: Option<bool>,
         profile: &'a RequestProfile,
         turn_state: Option<&'a str>,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self::from_template(
+            Cow::Owned(RenderTemplate::new(config, policy, profile)?),
+            canonical,
+            continuation,
+            generate,
+            profile.turn_id(),
+            turn_state,
+            policy.hedge,
+            &profile.wire,
+            Some(profile),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_template(
+        template: Cow<'a, RenderTemplate>,
+        canonical: ResponsesInput<'a>,
+        continuation: Option<Continuation<'a>>,
+        generate: Option<bool>,
+        turn_id: String,
+        turn_state: Option<&'a str>,
+        hedge: bool,
+        wire: &'a plan::WireMemo,
+        profile: Option<&'a RequestProfile>,
     ) -> Self {
-        let websocket = matches!(
-            policy.transport,
-            crate::client::ResponsesTransport::WebSocket
-        );
-        let retained = profile.retained_config.as_ref();
-        let model = retained.map_or_else(
-            || config.wire_model_id(policy.model),
-            |retained| {
-                crate::client::openai::prefixed_model_id(
-                    retained.model_id_prefix.as_deref(),
-                    policy.model,
-                )
-            },
-        );
-        let reasoning_mode =
-            retained.map_or(config.reasoning_mode, |retained| retained.reasoning_mode);
-        let store_responses =
-            retained.map_or(config.store_responses, |retained| retained.store_responses);
+        let (input, previous_response_id) = match continuation {
+            Some(continuation) => (
+                canonical.after(continuation.sent),
+                Some(continuation.previous_response_id),
+            ),
+            None => (canonical, None),
+        };
         let mut request_input = RequestInput {
             input,
-            reasoning_effort_updates: policy.model.supports_reasoning_effort_updates()
-                && retained.map_or(config.model_id_prefix.is_none(), |retained| {
-                    retained.model_id_prefix.is_none()
-                }),
-            custom_tools_as_functions: config
-                .responses_gateway
-                .as_deref()
-                .is_some_and(|gateway| gateway.sends_custom_tools_as_functions(policy.model)),
-            strip_image_detail: matches!(
-                policy.model,
-                crate::client::Model::Sol62
-                    | crate::client::Model::Sol
-                    | crate::client::Model::Terra
-                    | crate::client::Model::Luna
-                    | crate::client::Model::Astra62
-                    | crate::client::Model::Astra
-                    | crate::client::Model::DaybreakBlue
-            ),
-            top_level_tools: !policy.model.uses_responses_lite(),
+            reasoning_effort_updates: template.reasoning_effort_updates,
+            custom_tools_as_functions: template.custom_tools_as_functions,
+            strip_image_detail: template.strip_image_detail,
+            top_level_tools: !template.lite,
             prefix: None,
         };
-        request_input.prefix = profile.encoded_prefix(&request_input);
+        request_input.prefix = profile.and_then(|profile| profile.encoded_prefix(&request_input));
         let tools = request_input
             .top_level_tools
             .then(|| top_level_tools(&request_input))
             .flatten();
-        let turn_model = model.clone();
+        let parallel_tool_calls = !template.lite;
         Self {
-            kind: websocket.then_some("response.create"),
-            model,
+            template,
             previous_response_id,
             input: request_input,
             tools,
-            tool_choice: "auto",
-
-            parallel_tool_calls: !policy.model.uses_responses_lite(),
-            reasoning: ReasoningControls {
-                mode: policy
-                    .model
-                    .supports_reasoning_mode(reasoning_mode)
-                    .then(|| reasoning_mode.request_value())
-                    .flatten(),
-                effort: policy.model.wire_thinking(policy.thinking).as_str(),
-                summary: policy.model.requests_reasoning_summary().then_some("auto"),
-                context: policy.model.uses_responses_lite().then_some("all_turns"),
-            },
-            store: store_responses,
-            stream: true,
-            include: ["reasoning.encrypted_content"],
-            max_output_tokens: config.max_output_tokens,
-            prompt_cache_key: profile.prompt_cache_key(),
-            text: TextControls {
-                verbosity: policy.model.supports_verbosity().then_some("low"),
-                format: config.strict_json_schema.as_ref(),
-            }
-            .present(),
-
-            service_tier: policy.service_tier.request_value(policy.model),
+            parallel_tool_calls,
             generate,
-            client_metadata: ClientMetadata {
-                session_id: profile.session_id(),
-                thread_id: profile.thread_id(),
-                responses_lite: websocket.then_some("true"),
-                turn_state: websocket.then_some(turn_state).flatten(),
-                turn_metadata: Some(SerializedTurnMetadata {
-                    profile,
-                    request_kind: if generate == Some(false) {
-                        "prewarm"
-                    } else {
-                        "turn"
-                    },
-                    model: turn_model,
-                    reasoning_effort: policy.thinking.as_str(),
-                }),
-                hedge: policy.hedge.then_some("1"),
-            },
-            access_programs: config
-                .cyber_access_program_for(policy.model)
-                .map(|cyber| AccessPrograms { cyber }),
-            provider: config
-                .responses_gateway
-                .as_deref()
-                .and_then(crate::client::transport::ResponsesGateway::openrouter_provider),
-            provider_options: config
-                .responses_gateway
-                .as_deref()
-                .and_then(crate::client::transport::ResponsesGateway::vercel_provider_options),
-            wire: &profile.wire,
+            turn_id,
+            turn_state,
+            hedge,
+            wire,
         }
     }
 }
@@ -1266,12 +1496,12 @@ impl CreatePolicy {
 }
 
 #[derive(Clone, Copy, Serialize)]
-struct ReasoningControls {
+struct ReasoningControls<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    mode: Option<&'static str>,
-    effort: &'static str,
+    mode: Option<&'a str>,
+    effort: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<&'static str>,
+    summary: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<&'static str>,
 }
@@ -1279,9 +1509,9 @@ struct ReasoningControls {
 #[derive(Clone, Copy, Serialize)]
 struct TextControls<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    verbosity: Option<&'static str>,
+    verbosity: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<&'a StrictJsonSchema>,
+    format: Option<&'a RawValue>,
 }
 
 impl<'a> TextControls<'a> {
@@ -1311,39 +1541,25 @@ struct ClientMetadata<'a> {
     hedge: Option<&'static str>,
 }
 
-#[derive(Clone)]
-struct SerializedTurnMetadata<'a> {
-    profile: &'a RequestProfile,
+#[derive(Clone, Serialize)]
+struct TurnMetadata<'a> {
+    session_id: &'a str,
+    thread_id: &'a str,
+    turn_id: &'a str,
     request_kind: &'static str,
-    model: Cow<'static, str>,
-    reasoning_effort: &'static str,
+    model: &'a str,
+    reasoning_effort: &'a str,
 }
+
+#[derive(Clone)]
+struct SerializedTurnMetadata<'a>(TurnMetadata<'a>);
 
 impl Serialize for SerializedTurnMetadata<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        #[derive(Serialize)]
-        struct TurnMetadata<'a> {
-            session_id: &'a str,
-            thread_id: &'a str,
-            turn_id: String,
-            request_kind: &'static str,
-            model: &'a str,
-            reasoning_effort: &'static str,
-        }
-
-        let profile = self.profile;
-        let value = serde_json::to_string(&TurnMetadata {
-            session_id: profile.session_id(),
-            thread_id: profile.thread_id(),
-            turn_id: profile.turn_id(),
-            request_kind: self.request_kind,
-            model: &self.model,
-            reasoning_effort: self.reasoning_effort,
-        })
-        .map_err(serde::ser::Error::custom)?;
+        let value = serde_json::to_string(&self.0).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&value)
     }
 }

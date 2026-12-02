@@ -43,6 +43,7 @@ struct Wire {
     compact_turns: u64,
     turn: AtomicU64,
     round: AtomicU64,
+    calls: AtomicU64,
 }
 
 impl Wire {
@@ -60,6 +61,12 @@ impl Wire {
     fn begin(&self, at: u64) {
         self.turn.store(at, Ordering::Release);
         self.round.store(0, Ordering::Release);
+        self.calls.store(0, Ordering::Release);
+    }
+
+    fn ran(&self) -> bool {
+        self.round.load(Ordering::Acquire) >= 2
+            && self.calls.load(Ordering::Acquire) == CELL_CALLS
     }
 }
 
@@ -69,8 +76,11 @@ impl HttpTransport for Wired {
     fn post(&self, request: HttpRequest) -> HttpFuture<'_, Result<HttpResponse, HttpError>> {
         Box::pin(async move {
             let compacting = request.body.contains(memory::COMPACT_MARK);
-            drop(request);
             let at = self.0.turn.load(Ordering::Acquire);
+            let answered = request
+                .body
+                .contains(&format!("\"tool_use_id\":\"toolu_cells{at}r"));
+            drop(request);
             if compacting {
                 let id = format!("cells{at}c");
                 let block = json!({"type": "text", "text": ""});
@@ -87,13 +97,13 @@ impl HttpTransport for Wired {
             }
             let round = self.0.round.fetch_add(1, Ordering::AcqRel);
             let id = format!("cells{at}r{round}");
-            let full = round > 0 && (at + 1) % self.0.compact_turns == 0;
+            let full = answered && (at + 1) % self.0.compact_turns == 0;
             let input_tokens = if full {
                 nanocode::claude::default_context_window_tokens(memory::CLAUDE_MODEL)
             } else {
                 1
             };
-            let (block, delta, stop) = if round == 0 {
+            let (block, delta, stop) = if !answered {
                 (
                     json!({"type": "tool_use", "id": format!("toolu_{id}"), "name": "exec", "input": {}}),
                     json!({"type": "input_json_delta", "partial_json": json!({"code": self.0.code(at)}).to_string()}),
@@ -135,7 +145,7 @@ impl InboxHost for Quiet {
     }
 }
 
-struct Lookup;
+struct Lookup(Arc<Wire>);
 
 impl nanocode::FunctionHandler for Lookup {
     fn call<'a>(
@@ -144,6 +154,7 @@ impl nanocode::FunctionHandler for Lookup {
         input: Value,
         _context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
+        self.0.calls.fetch_add(1, Ordering::AcqRel);
         Box::pin(async move { Ok(json!({"key": input.get("key"), "value": 1})) })
     }
 }
@@ -168,7 +179,7 @@ async fn runtime(
             TOOL,
             "Look up a key.",
             json!({"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}),
-            Arc::new(Lookup),
+            Arc::new(Lookup(Arc::clone(wire))),
         ))
         .code_mode_host(executors)
         .build()
@@ -214,7 +225,7 @@ async fn cell_turn(
         .result()
         .await
         .map_err(|error| format!("turn {at} result: {error}"))?;
-    if wire.round.load(Ordering::Acquire) < 2 {
+    if !wire.ran() {
         return Err(format!("turn {at} ran no cell"));
     }
     let result = Map::from_iter([("text".to_owned(), Value::String(format!("answer {at}")))]);
@@ -266,6 +277,7 @@ pub(super) async fn reopen_idle(seed: u64, shape: Shape) -> Result<(Reopen, u64,
         compact_turns: shape.compact,
         turn: AtomicU64::new(0),
         round: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
     });
     written(&host, &mut rng, shape, &wire).await?;
     let baseline = memory::Heap::count().live;
@@ -318,7 +330,7 @@ pub(super) async fn reopen_idle(seed: u64, shape: Shape) -> Result<(Reopen, u64,
         .meter
         .cost()
         .since(before, log.read(Fold::resident_bytes).await);
-    if !matches!(driven, Driven::Finished(_)) || wire.round.load(Ordering::Acquire) < 2 {
+    if !matches!(driven, Driven::Finished(_)) || !wire.ran() {
         return Err(format!("the first turn after the reopen ran as {driven:?}"));
     }
     let idle = Idle {
@@ -365,6 +377,7 @@ pub(super) async fn live(seed: u64, shape: Shape) -> Result<(Vec<Turned>, u64), 
         compact_turns: shape.compact,
         turn: AtomicU64::new(0),
         round: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
     });
     let log = opened(&host, shape).await?;
     let store = session_store(&log)?;
@@ -395,7 +408,7 @@ pub(super) async fn live(seed: u64, shape: Shape) -> Result<(Vec<Turned>, u64), 
         let driven = crate::inboxstress::pumped(&mut pump, inbox.drive(Some(&request)))
             .await
             .map_err(|error| format!("live turn {at}: {error}"))?;
-        if !matches!(driven, Driven::Finished(_)) || wire.round.load(Ordering::Acquire) < 2 {
+        if !matches!(driven, Driven::Finished(_)) || !wire.ran() {
             return Err(format!("live turn {at} ran as {driven:?}"));
         }
         let cost = host.meter.cost().since(before, 0);

@@ -15,7 +15,7 @@ use nanocode_agent_core::{
     Agent, NanocodeError, Result as AgentResult, SessionCheckpoint, TurnControl, TurnResult,
     TurnUsage,
 };
-use nanocode_sync::{Signal, mpsc, oneshot};
+use nanocode_sync::{Atom, Signal, mpsc, oneshot};
 use nanocode_trace::Instrument;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -38,6 +38,7 @@ pub(super) struct HarnessHandle {
     urgent: mpsc::UnboundedSender<Box<DeliveryCommand>>,
     side_questions: Arc<AtomicUsize>,
     closing: Arc<Signal>,
+    turn: Arc<Atom<Option<TurnControl>>>,
 }
 
 pub(super) struct SideQuestionLease(Arc<AtomicUsize>);
@@ -105,6 +106,10 @@ enum HarnessCommand {
         interrupted: bool,
         response: oneshot::Sender<std::io::Result<()>>,
     },
+    Follow {
+        capacity: TurnCapacity,
+        response: oneshot::Sender<std::io::Result<bool>>,
+    },
 }
 
 struct Harness {
@@ -127,12 +132,15 @@ struct Harness {
     submitted: Option<nanocode_platform::Instant>,
     closing: Arc<Signal>,
     carried: BTreeSet<MessageId>,
+    turn: Arc<Atom<Option<TurnControl>>>,
+    facts_after: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone, Copy)]
 enum Delivery<'a> {
     Task,
     Messages(&'a [AgentMessage]),
+    Follow(&'a (String, serde_json::Value)),
 }
 
 impl Delivery<'_> {
@@ -147,6 +155,7 @@ impl Delivery<'_> {
                     .join("-");
                 format!("subagent-messages:{session_id}:{ids}")
             }
+            Self::Follow((request_id, _)) => request_id.clone(),
         }
     }
 
@@ -180,6 +189,7 @@ enum Contract {
 }
 
 struct ActiveTurn {
+    request: Option<String>,
     control: TurnControl,
     result: Task<AgentResult<TurnResult>>,
     _capacity: TurnCapacity,
@@ -244,6 +254,15 @@ impl HarnessHandle {
         drop(self.commands.try_send(Box::new(HarnessCommand::Submitted)));
     }
 
+    pub(super) async fn end_after_tools(&self) {
+        let Some(control) = self.turn.read(Option::clone) else {
+            return;
+        };
+        if let Err(error) = control.end_after_tools().await {
+            nanocode_trace::debug!(%error, "a subagent turn with a durable result runs until its grace ends");
+        }
+    }
+
     pub(super) async fn interrupt(&self) -> std::io::Result<()> {
         self.request(|response| HarnessCommand::Interrupt { response })
             .await
@@ -274,6 +293,17 @@ impl HarnessHandle {
             response,
         })
         .await
+    }
+
+    pub(super) async fn follow(&self, capacity: TurnCapacity) -> std::io::Result<bool> {
+        let (response, result) = oneshot::channel();
+        self.commands
+            .send(Box::new(HarnessCommand::Follow { capacity, response }))
+            .await
+            .map_err(|_| std::io::Error::other("subagent harness is closed"))?;
+        result
+            .await
+            .map_err(|_| std::io::Error::other("subagent harness stopped before responding"))?
     }
 
     pub(super) fn enqueue_delivery(
@@ -350,12 +380,14 @@ pub(super) fn spawn(
     let (deferred, deferred_receiver) = mpsc::unbounded_channel();
     let (urgent, urgent_receiver) = mpsc::unbounded_channel();
     let closing = Arc::new(Signal::new());
+    let turn = Arc::new(Atom::new(None));
     let handle = HarnessHandle {
         commands,
         deferred,
         urgent,
         side_questions: Arc::new(AtomicUsize::new(0)),
         closing: Arc::clone(&closing),
+        turn: Arc::clone(&turn),
     };
     let span = nanocode_trace::info_span!(
         "subagent.harness",
@@ -385,6 +417,8 @@ pub(super) fn spawn(
             parked: 0,
             submitted: None,
             closing,
+            turn,
+            facts_after: std::sync::atomic::AtomicU64::new(0),
         }
         .run()
         .instrument(span),
@@ -394,6 +428,11 @@ pub(super) fn spawn(
 
 impl Harness {
     async fn run(mut self) {
+        self.run_until_closed().await;
+        self.turn.set(None);
+    }
+
+    async fn run_until_closed(&mut self) {
         loop {
             match self.next_event().await {
                 HarnessEvent::Command(Some(command)) => {
@@ -453,7 +492,7 @@ impl Harness {
         let Ok(Some(call)) = agent.park().await else {
             return false;
         };
-        let Some(mut active) = self.active.take() else {
+        let Some(mut active) = self.take_active() else {
             return false;
         };
         drop((&mut active.result).await);
@@ -552,12 +591,44 @@ impl Harness {
             .map_err(std::io::Error::other)?;
         self.carry(&id, &session_id).await;
         self.contract = Contract::Delivered;
-        self.active = Some(ActiveTurn {
+        self.activate(ActiveTurn {
+            request: Some(id),
             control: turn.control(),
             result: platform::spawn(turn.result()),
             _capacity: capacity,
         });
         Ok(())
+    }
+
+    fn activate(&mut self, active: ActiveTurn) {
+        self.turn.set(Some(active.control.clone()));
+        self.active = Some(active);
+    }
+
+    /// Takes the active turn and drops the handle's copy of its control, which holds the
+    /// backend: a parked or closed agent must not stay alive through it.
+    fn take_active(&mut self) -> Option<ActiveTurn> {
+        self.turn.set(None);
+        self.active.take()
+    }
+
+    async fn follow(&mut self, capacity: TurnCapacity) -> std::io::Result<bool> {
+        if self.active.is_some() || self.closing.is_fired() {
+            return Ok(false);
+        }
+        let (Some(registry), Some(agent)) = (self.registry.upgrade(), self.agent.as_ref()) else {
+            return Ok(false);
+        };
+        let session_id = agent.session_id().to_owned();
+        let Some(Some(pending)) = registry
+            .remote_pending_turn(&self.root_session_id, self.id, &session_id)
+            .await
+        else {
+            return Ok(false);
+        };
+        self.start_turn(String::new(), capacity, false, Delivery::Follow(&pending))
+            .await?;
+        Ok(true)
     }
 
     async fn next_event(&mut self) -> HarnessEvent {
@@ -679,6 +750,10 @@ impl Harness {
                 response,
             } => {
                 let _ = response.send(self.resume(hibernated, capacity, interrupted).await);
+                false
+            }
+            HarnessCommand::Follow { capacity, response } => {
+                let _ = response.send(self.follow(capacity).await);
                 false
             }
         }
@@ -959,10 +1034,11 @@ impl Harness {
 
     async fn finish_active(&mut self) {
         self.submitted = None;
-        let Some(mut active) = self.active.take() else {
+        let Some(mut active) = self.take_active() else {
             return;
         };
         let result = (&mut active.result).await;
+        self.log_finished(active.request.as_deref(), &result).await;
         self.publish_turn_result(result).await;
     }
 
@@ -986,7 +1062,12 @@ impl Harness {
 
     async fn turn_finished(&mut self, result: Result<AgentResult<TurnResult>, TaskError>) {
         self.submitted = None;
-        let active = self.active.take();
+        let active = self.take_active();
+        self.log_finished(
+            active.as_ref().and_then(|active| active.request.as_deref()),
+            &result,
+        )
+        .await;
         if let (Some(active), Ok(Ok(finished))) = (active, &result)
             && self.remind(active, finished.usage.clone()).await
         {
@@ -1012,12 +1093,25 @@ impl Harness {
             Some(context) => context.prompt(prompt),
             None => prompt,
         };
+        let request = format!("subagent-reminder:{}:{revision}", agent.session_id());
+        let logged = match serde_json::value::to_raw_value(&prompt) {
+            Ok(value) => match crate::facts::prompted(&request, value) {
+                Ok(input) => self.log_input(&registry, agent.session_id(), input).await,
+                Err(error) => Err(std::io::Error::other(error)),
+            },
+            Err(error) => Err(std::io::Error::other(error)),
+        };
+        if let Err(error) = logged {
+            nanocode_trace::warn!(id = %self.id, %error, "a resumed subagent turn's reminder was not logged");
+            return false;
+        }
         match agent
-            .prompt(nanocode_agent_core::PromptRequest::new(prompt))
+            .prompt(nanocode_agent_core::PromptRequest::new(prompt).request_id(request.clone()))
             .await
         {
             Ok(turn) => {
-                self.active = Some(ActiveTurn {
+                self.activate(ActiveTurn {
+                    request: Some(request),
                     control: turn.control(),
                     result: platform::spawn(turn.result()),
                     _capacity: active._capacity,
@@ -1028,6 +1122,65 @@ impl Harness {
                 nanocode_trace::warn!(id = %self.id, %error, "a resumed subagent turn could not be reminded to submit its result");
                 false
             }
+        }
+    }
+
+    async fn log_input(
+        &self,
+        registry: &Registry,
+        session_id: &str,
+        input: nanocode_durability_core::Input<Box<serde_json::value::RawValue>>,
+    ) -> std::io::Result<()> {
+        let Some(host) = registry
+            .facts_host(&self.root_session_id)
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsTurnUnlogged))
+        else {
+            return Ok(());
+        };
+        self.log_fact(&host, session_id, crate::facts::stored(input))
+            .await
+    }
+
+    async fn log_fact(
+        &self,
+        host: &crate::facts::Host,
+        session_id: &str,
+        fact: nanocode_durability_core::StoredFact,
+    ) -> std::io::Result<()> {
+        let log = host.logs.scoped(session_id, false);
+        let after = self.facts_after.load(Ordering::Acquire);
+        let seq = crate::facts::append(&*log, after, fact)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.facts_after.store(seq, Ordering::Release);
+        Ok(())
+    }
+
+    async fn log_finished(
+        &self,
+        request: Option<&str>,
+        result: &Result<AgentResult<TurnResult>, TaskError>,
+    ) {
+        let (Some(request), Some(registry), Some(agent)) =
+            (request, self.registry.upgrade(), self.agent.as_ref())
+        else {
+            return;
+        };
+        let Some(host) = registry.facts_host(&self.root_session_id) else {
+            return;
+        };
+        let outcome = match result {
+            Ok(Ok(_)) => nanocode_durability_core::Outcome::Completed,
+            Ok(Err(NanocodeError::TurnCancelled)) => nanocode_durability_core::Outcome::Cancelled,
+            Ok(Err(_)) | Err(_) => nanocode_durability_core::Outcome::Failed,
+        };
+        let after = self.facts_after.load(Ordering::Acquire);
+        let logged = match crate::facts::finished(request, after, outcome) {
+            Ok(fact) => self.log_fact(&host, agent.session_id(), fact).await,
+            Err(error) => Err(std::io::Error::other(error)),
+        };
+        if let Err(error) = logged {
+            nanocode_trace::warn!(id = %self.id, %error, "a subagent turn's close was not logged");
         }
     }
 

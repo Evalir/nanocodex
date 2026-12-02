@@ -143,7 +143,8 @@ impl RecordCache {
         Some(Some(Arc::new(reserved)))
     }
 
-    fn get(&self, state_id: &str, keys: &[String]) -> Vec<Option<Arc<str>>> {
+    #[must_use]
+    pub fn get(&self, state_id: &str, keys: &[String]) -> Vec<Option<Arc<str>>> {
         let state: Arc<str> = Arc::from(state_id);
         self.records.read(|records| {
             keys.iter()
@@ -157,7 +158,7 @@ impl RecordCache {
         })
     }
 
-    fn put(&self, state_id: &str, records: Vec<(String, Arc<str>)>) {
+    pub fn put(&self, state_id: &str, records: Vec<(String, Arc<str>)>) {
         if records.is_empty() {
             return;
         }
@@ -190,6 +191,20 @@ impl RecordCache {
         });
     }
 
+    pub fn put_whole(&self, state_id: &str, records: Vec<(String, Arc<str>)>) -> bool {
+        let wanted = records
+            .iter()
+            .map(|(key, value)| state_id.len() + key.len() + value.len())
+            .sum::<usize>();
+        let used = self.records.read(|records| records.used);
+        if used.saturating_add(wanted) > self.budget {
+            self.records.set(Records::default());
+            return false;
+        }
+        self.put(state_id, records);
+        true
+    }
+
     pub fn remember(&self, writes: &StagedWrites) {
         writes.written(|state_id, records| self.put(state_id, records));
     }
@@ -205,7 +220,7 @@ impl RecordCache {
 fn written(records: &[StoreRecord]) -> Vec<(String, Arc<str>)> {
     records
         .iter()
-        .map(|record| (record.key.clone(), Arc::clone(&record.value)))
+        .map(|record| (record.key.clone(), record.value.clone().into_arc()))
         .collect()
 }
 
@@ -389,6 +404,10 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
 
     fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
         self.base.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        self.base.facts_only()
     }
 
     fn batches_companion_acquisition(&self) -> bool {

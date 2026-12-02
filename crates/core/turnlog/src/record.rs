@@ -284,7 +284,7 @@ pub enum Record {
     },
     Stored {
         key: String,
-        value: std::sync::Arc<str>,
+        value: nanocode_durability_core::Text,
     },
     Woken {
         generation: u64,

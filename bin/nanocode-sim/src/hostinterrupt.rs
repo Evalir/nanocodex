@@ -26,7 +26,7 @@ use nanocode::{
     },
     turnlog::OneLog,
 };
-use nanocode_backend_codex::sim::Mutation as CodexMutation;
+use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;
 use nanocode_sync::Atom;
@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 mod identified;
 mod moved;
 mod persist;
+mod retry;
 
 use crate::{
     antigravitydurable::Gemini,
@@ -74,15 +75,19 @@ pub enum HostInterruptMutation {
     ClaudeIdentifiedRefused,
     ReadyStopsRoot,
     CodexNudgeReplyReplaces,
+    SubmitKeepsTurn,
+    TurnRateLimitUnclassified,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
         Self::ReadyStopsRoot,
         Self::CodexNudgeReplyReplaces,
+        Self::SubmitKeepsTurn,
+        Self::TurnRateLimitUnclassified,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -93,6 +98,8 @@ impl HostInterruptMutation {
             Self::ClaudeIdentifiedRefused => "claude_identified_refused",
             Self::ReadyStopsRoot => "ready_stops_root",
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
+            Self::SubmitKeepsTurn => "submit_keeps_turn",
+            Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
         }
     }
 
@@ -120,12 +127,17 @@ impl HostInterruptMutation {
             Self::CodexNudgeReplyReplaces => CodexMutation::NudgeReplyReplacesFinal,
             _ => CodexMutation::None,
         });
+        client::sim::mutate(match self {
+            Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            _ => client::sim::Mutation::None,
+        });
         nanocode::claude::sim::mutate(match self {
             Self::ClaudeIdentifiedRefused => ClaudeMutation::IdentifiedRefused,
             _ => ClaudeMutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
             Self::ReadyStopsRoot => SubagentsMutation::ReadyStopsRoot,
+            Self::SubmitKeepsTurn => SubagentsMutation::SubmitKeepsTurn,
             _ => SubagentsMutation::None,
         });
     }
@@ -166,6 +178,10 @@ enum Backend {
 const BACKENDS: [Backend; 3] = [Backend::Claude, Backend::Codex, Backend::Gemini];
 
 impl Backend {
+    const fn ends_submitted_turns(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
     fn selection(self) -> ModelSelection {
         match self {
             Self::Claude => ModelSelection::new(HarnessFamily::Claude, CLAUDE_MODEL),
@@ -900,6 +916,9 @@ fn simulate(seed: u64) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    if let Err(error) = retry::verify(seed) {
+        wrong.push(error);
+    }
     for backend in BACKENDS {
         let case = Case::of(seed, backend);
         let (run, calls) = simulate_case(seed, case);

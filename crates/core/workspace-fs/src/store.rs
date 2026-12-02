@@ -133,6 +133,18 @@ impl From<Corrupt> for Failure {
     }
 }
 
+pub trait Roots: MaybeSend + MaybeSync {
+    fn roots(&self) -> StoreFuture<'_, Result<Vec<Digest>, Failure>>;
+}
+
+pub struct NoRoots;
+
+impl Roots for NoRoots {
+    fn roots(&self) -> StoreFuture<'_, Result<Vec<Digest>, Failure>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+}
+
 pub trait Store: MaybeSend + MaybeSync {
     fn load<'a>(&'a self, workspace: &'a str) -> StoreFuture<'a, Result<Manifest, Failure>>;
 

@@ -47,6 +47,7 @@ pub(crate) struct DiskLog {
     root: PathBuf,
     row_bytes_max: u64,
     largest: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
     tails: Atom<BTreeMap<String, Tail>>,
 }
 
@@ -177,6 +178,7 @@ impl DiskLog {
         root: PathBuf,
         row_bytes_max: u64,
         largest: Arc<AtomicU64>,
+        reads: Arc<AtomicU64>,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(&root).map_err(|error| format!("disk log dir: {error}"))?;
         assert!(row_bytes_max > 0, "a row holds bytes");
@@ -184,6 +186,7 @@ impl DiskLog {
             root,
             row_bytes_max,
             largest,
+            reads,
             tails: Atom::new(BTreeMap::new()),
         })
     }
@@ -312,6 +315,7 @@ impl LogHost for DiskLog {
         from: u64,
         to: u64,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
+        self.reads.fetch_add(1, Ordering::AcqRel);
         Box::pin(async move { self.rows(scope, from, to) })
     }
 
@@ -319,6 +323,7 @@ impl LogHost for DiskLog {
         &'a self,
         scope: &'a str,
     ) -> StoreFuture<'a, Result<Vec<(u64, String)>, StoreError>> {
+        self.reads.fetch_add(1, Ordering::AcqRel);
         Box::pin(async move {
             let tail = self.tail(scope);
             self.rows(scope, tail.snapshot.unwrap_or(0), tail.end)

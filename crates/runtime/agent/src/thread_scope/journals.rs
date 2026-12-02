@@ -572,7 +572,7 @@ impl CellJournalSink for ThreadJournals {
                         log.job_staged(move |staged| {
                             staged.push(Record::Stored {
                                 key: key.as_ref().to_owned(),
-                                value: Arc::clone(&stored),
+                                value: Arc::clone(&stored).into(),
                             })
                         })
                         .await

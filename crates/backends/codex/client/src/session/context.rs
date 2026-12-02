@@ -134,6 +134,34 @@ impl ContextManager {
         truncated
     }
 
+    pub fn trailing(&self, run: impl Fn(&ResponseItem) -> bool) -> usize {
+        self.items.iter_rev().take_while(|item| run(item)).count()
+    }
+
+    pub fn retain_from(&mut self, start: usize, keep: impl Fn(&ResponseItem) -> bool) {
+        let kept = self
+            .items
+            .iter_from(start)
+            .filter(|item| keep(item))
+            .cloned()
+            .collect::<Vec<_>>();
+        if kept.len() == self.items.len() - start {
+            return;
+        }
+        if self.token_usage_is_estimate
+            && let Some(usage) = &mut self.last_token_usage
+        {
+            let removed = self
+                .items
+                .iter_from(start)
+                .filter(|item| !keep(item))
+                .map(compaction::estimate_item_tokens)
+                .fold(0, u64::saturating_add);
+            usage.total_tokens = usage.total_tokens.saturating_sub(removed);
+        }
+        self.items.replace_suffix(start, kept);
+    }
+
     pub fn commit_tail(&mut self) {
         self.items.commit_tail();
         if self.calls.is_balanced() {
@@ -832,7 +860,44 @@ fn truncate_tool_output(item: &mut ResponseItem, token_limit: usize) -> bool {
     }
 }
 
+fn omitted_marker(omitted: usize) -> String {
+    format!("[omitted {omitted} text items ...]")
+}
+
+fn omitted_before(items: &mut Vec<FunctionOutputContent>) -> usize {
+    let Some(FunctionOutputContent::InputText { text }) = items.last() else {
+        return 0;
+    };
+    let Some(omitted) = text
+        .strip_prefix("[omitted ")
+        .and_then(|rest| rest.strip_suffix(" text items ...]"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .filter(|omitted| *omitted > 0 && **text == *omitted_marker(*omitted))
+    else {
+        return 0;
+    };
+    items.pop();
+    omitted
+}
+
+#[must_use]
+pub fn truncated_output(output: &FunctionOutputBody, token_limit: usize) -> Option<FunctionOutputBody> {
+    let mut item = ResponseItem::function_call_output(String::new(), output.clone());
+    if !truncate_tool_output(&mut item, token_limit) {
+        return None;
+    }
+    let mut again = item.clone();
+    if truncate_tool_output(&mut again, token_limit) {
+        return None;
+    }
+    match item {
+        ResponseItem::FunctionCallOutput { output, .. } => Some(output),
+        _ => None,
+    }
+}
+
 fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: usize) -> bool {
+    let earlier = omitted_before(items);
     let mut remaining = token_limit;
     let mut omitted_text_items = 0usize;
     let mut truncated = false;
@@ -852,7 +917,7 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
                     *text = compaction::truncate_middle_with_token_budget(text, remaining)
                         .into_boxed_str();
                     truncated = true;
-                    if text.is_empty() {
+                    if text.is_empty() || text.len().div_ceil(4) > remaining {
                         omitted_text_items += 1;
                     } else {
                         output.push(item);
@@ -866,9 +931,10 @@ fn truncate_output_content(items: &mut Vec<FunctionOutputContent>, token_limit: 
             FunctionOutputContent::InputAudio { .. } => truncated = true,
         }
     }
-    if omitted_text_items > 0 {
+    let omitted = earlier + omitted_text_items;
+    if omitted > 0 {
         output.push(FunctionOutputContent::InputText {
-            text: format!("[omitted {omitted_text_items} text items ...]").into_boxed_str(),
+            text: omitted_marker(omitted).into_boxed_str(),
         });
     }
     *items = output;

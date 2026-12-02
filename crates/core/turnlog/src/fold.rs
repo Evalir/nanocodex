@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     ops::{Bound, Range},
-    sync::Arc,
 };
 
 use nanocode_durability_core::{
@@ -431,24 +430,106 @@ pub(crate) struct Plan {
     pub(crate) superseded: Vec<std::ops::Range<u64>>,
 }
 
+/// The owners of a placed row a fold keeps cold until its next snapshot, in key order. A key
+/// whose tail is an even run of at least 32 lowercase hex digits (a content key, such as
+/// c:<64 hex>) keeps its head once per shelf and its tail packed two digits to a byte: a long
+/// session places hundreds of such keys a turn, each of them about a hundred bytes as text.
 #[derive(Clone, Debug)]
 struct Shelf {
     bytes: Box<[u64]>,
-    ends: Box<[usize]>,
-    keys: Box<str>,
+    heads: Box<[Box<str>]>,
+    head: Box<[u32]>,
+    ends: Box<[u32]>,
+    tails: Box<[u8]>,
+}
+
+const PACKED_TAIL_DIGITS: usize = 32;
+
+fn hex_tail(key: &str) -> usize {
+    let digits = key
+        .bytes()
+        .rev()
+        .take_while(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        .count();
+    let digits = digits & !1;
+    if digits < PACKED_TAIL_DIGITS || crate::sim::mutated(crate::sim::Mutation::ShelvedKeysWhole) {
+        0
+    } else {
+        digits
+    }
+}
+
+fn nibble(digit: u8) -> u8 {
+    match digit {
+        b'0'..=b'9' => digit - b'0',
+        _ => digit - b'a' + 10,
+    }
 }
 
 impl Shelf {
-    fn key(&self, index: usize) -> &str {
-        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.keys[start..self.ends[index]]
+    fn new<'a>(owners: impl Iterator<Item = (&'a String, u64)>) -> Self {
+        let mut heads: Vec<Box<str>> = Vec::new();
+        let (mut head, mut ends, mut tails, mut bytes) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut previous: Option<&str> = None;
+        for (owner, full) in owners {
+            assert!(
+                previous.is_none_or(|previous| previous < owner.as_str()),
+                "a shelf takes its owners in key order"
+            );
+            previous = Some(owner);
+            let digits = hex_tail(owner);
+            let (kept, tail) = owner.split_at(owner.len() - digits);
+            let at = match heads.iter().position(|known| &**known == kept) {
+                Some(at) => at,
+                None => {
+                    heads.push(kept.into());
+                    heads.len() - 1
+                }
+            };
+            head.push(u32::try_from(at).expect("a shelf's heads fit in u32"));
+            for pair in tail.as_bytes().chunks_exact(2) {
+                tails.push(nibble(pair[0]) << 4 | nibble(pair[1]));
+            }
+            ends.push(u32::try_from(tails.len()).expect("a shelf's tails fit in u32"));
+            bytes.push(full);
+        }
+        Self {
+            bytes: bytes.into_boxed_slice(),
+            heads: heads.into_boxed_slice(),
+            head: head.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+            tails: tails.into_boxed_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn key_bytes(&self, index: usize) -> impl Iterator<Item = u8> + '_ {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |before| self.ends[before] as usize);
+        let tail = &self.tails[start..self.ends[index] as usize];
+        self.heads[self.head[index] as usize].bytes().chain(
+            tail.iter()
+                .flat_map(|byte| [byte >> 4, byte & 0x0f])
+                .map(|nibble| b"0123456789abcdef"[usize::from(nibble)]),
+        )
+    }
+
+    fn key(&self, index: usize) -> String {
+        let key = String::from_utf8(self.key_bytes(index).collect())
+            .expect("a shelved key decodes to the text it was shelved from");
+        key
     }
 
     fn position(&self, owner: &str) -> Result<usize, usize> {
-        let (mut low, mut high) = (0, self.ends.len());
+        let (mut low, mut high) = (0, self.len());
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.key(middle).cmp(owner) {
+            match self.key_bytes(middle).cmp(owner.bytes()) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
                 std::cmp::Ordering::Equal => return Ok(middle),
@@ -458,9 +539,25 @@ impl Shelf {
     }
 
     fn holds_state(&self, state: &str) -> bool {
-        let prefix = format!("{state}\n");
+        let prefix = format!(
+            "{state}
+"
+        );
         let at = self.position(&prefix).unwrap_or_else(|at| at);
-        at < self.ends.len() && self.key(at).starts_with(&prefix)
+        at < self.len() && self.key_bytes(at).take(prefix.len()).eq(prefix.bytes())
+    }
+
+    fn held_bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of_val(&*self.bytes)
+            + size_of_val(&*self.head)
+            + size_of_val(&*self.ends)
+            + self.tails.len()
+            + self
+                .heads
+                .iter()
+                .map(|head| size_of::<Box<str>>() + head.len())
+                .sum::<usize>()
     }
 }
 
@@ -828,7 +925,7 @@ pub struct Fold {
     chains: BTreeMap<u64, u64>,
     cells: BTreeMap<(String, u64), Vec<Box<RawValue>>>,
     checkpoints: BTreeMap<String, Checkpoint>,
-    dead: BTreeMap<String, Arc<str>>,
+    dead: BTreeMap<String, nanocode_durability_core::Text>,
     ends: u64,
     events: Vec<Event>,
     facts: Vec<StoredFact>,
@@ -884,7 +981,7 @@ pub struct Fold {
     segments: Vec<Segment>,
     shelved: BTreeMap<u64, Shelf>,
     seq: u64,
-    stored: BTreeMap<String, Arc<str>>,
+    stored: BTreeMap<String, nanocode_durability_core::Text>,
     released: BTreeMap<String, u64>,
     released_through: u64,
     released_end: u64,
@@ -940,7 +1037,7 @@ fn legacy_owner_of(record: &Record) -> Option<&str> {
 pub(crate) fn legacy_name(key: &str) -> Option<String> {
     let record = Record::Stored {
         key: key.to_owned(),
-        value: Arc::from(""),
+        value: "".into(),
     };
     legacy_owner_of(&record)
         .filter(|owner| *owner != key)
@@ -1113,16 +1210,19 @@ impl Fold {
     }
 
     pub(crate) fn unlisted_interiors(&self) -> Vec<(String, Section)> {
-        if self.runs_writing() {
+        if self.runs_writing()
+            && crate::sim::mutated(crate::sim::Mutation::UnindexedInteriorsUnloaded)
+        {
             return Vec::new();
         }
+        let written = if self.runs_writing() {
+            Vec::new()
+        } else {
+            self.writes()
+        };
         self.cold_interiors(
-            self.owners
-                .iter()
-                .filter(
-                    |(_, state)| matches!(state, Owner::Warm { delta, .. } if !delta.is_empty()),
-                )
-                .map(|(owner, _)| owner.as_str())
+            written
+                .into_iter()
                 .chain(self.unindexed().map(String::as_str)),
         )
     }
@@ -2075,19 +2175,19 @@ impl Fold {
             panic!("turn log shelved row {row}, which it did not place since the last snapshot");
         };
         assert!(
-            count == shelf.ends.len() as u64,
+            count == shelf.len() as u64,
             "turn log shelved {} owners of row {row}, which holds {count}",
-            shelf.ends.len()
+            shelf.len()
         );
         let section = Section { row, rows };
         for (index, bytes) in shelf.bytes.iter().enumerate() {
             let owner = shelf.key(index);
             assert!(
-                !self.owners.contains_key(owner),
+                !self.owners.contains_key(&owner),
                 "turn log owner {owner} is resident while its row {row} is shelved"
             );
             self.owners.insert(
-                owner.to_owned(),
+                owner,
                 Owner::Cold {
                     entry: Entry {
                         checkpoint: false,
@@ -2157,26 +2257,11 @@ impl Fold {
             if !clean || placed != Some(owners.len() as u64) {
                 continue;
             }
-            let mut keys = String::with_capacity(owners.iter().map(|(owner, _)| owner.len()).sum());
-            let mut ends = Vec::with_capacity(owners.len());
-            let mut bytes = Vec::with_capacity(owners.len());
-            for (owner, full) in owners {
-                keys.push_str(owner);
-                ends.push(keys.len());
-                bytes.push(full);
-            }
-            shelves.push((
-                row,
-                Shelf {
-                    bytes: bytes.into_boxed_slice(),
-                    ends: ends.into_boxed_slice(),
-                    keys: keys.into_boxed_str(),
-                },
-            ));
+            shelves.push((row, Shelf::new(owners.into_iter())));
         }
         for (row, shelf) in shelves {
-            for index in 0..shelf.ends.len() {
-                self.owners.remove(shelf.key(index));
+            for index in 0..shelf.len() {
+                self.owners.remove(&shelf.key(index));
             }
             self.shelved.insert(row, shelf);
         }
@@ -2587,15 +2672,23 @@ impl Fold {
             .collect()
     }
 
-    pub(crate) fn written_pages(&self) -> usize {
+    pub(crate) fn touched_pages(&self) -> usize {
+        let placed = !crate::sim::mutated(crate::sim::Mutation::EstimatePerCommitPages);
+        let shelved = self.shelved.values().filter(|_| placed).flat_map(|shelf| {
+            (0..shelf.ends.len())
+                .filter_map(|index| self.page_of(&shelf.key(index)).map(|(first, _)| first))
+        });
+        let unindexed = self.unindexed().filter(|_| placed).map(String::as_str);
         let pages = self
             .writes()
             .into_iter()
+            .chain(unindexed)
             .filter_map(|owner| self.page_of(owner).map(|(first, _)| first))
+            .chain(shelved)
             .collect::<BTreeSet<_>>();
         assert!(
             pages.len() <= self.pages.len(),
-            "written owners lie in listed pages"
+            "owners touched since the snapshot lie in listed pages"
         );
         pages.len()
     }
@@ -3046,7 +3139,7 @@ impl Fold {
                     if let Some(value) = self.stored_shared(key) {
                         take(Record::Stored {
                             key: key.clone(),
-                            value: Arc::clone(value),
+                            value: value.clone(),
                         })?;
                     }
                 }
@@ -3090,7 +3183,7 @@ impl Fold {
             if let Some(value) = self.stored_shared(owner) {
                 take(Record::Stored {
                     key: owner.to_owned(),
-                    value: Arc::clone(value),
+                    value: value.clone(),
                 })?;
             }
             return Ok(false);
@@ -3309,7 +3402,7 @@ impl Fold {
             fences.push(format!("{:032x}", chunk[0].0));
             records.push(Record::Stored {
                 key: run.leaf_key(leaf),
-                value: Arc::from(
+                value: nanocode_durability_core::Text::from(
                     retired_value_of(chunk.iter().map(|(id, retired)| (id, retired)))?.get(),
                 ),
             });
@@ -3435,7 +3528,15 @@ impl Fold {
             .iter()
             .map(|(id, retired)| (*id, retired.clone()))
             .collect::<Vec<_>>();
-        self.run_records(&entries, false).map(Some)
+        let mut records = Vec::new();
+        if !crate::sim::mutated(crate::sim::Mutation::RunKeepsTurns) {
+            records.push(Record::Host {
+                key: RETIRED_KEY.to_owned(),
+                value: self.retired_value()?,
+            });
+        }
+        records.extend(self.run_records(&entries, false)?);
+        Ok(Some(records))
     }
 
     pub(crate) fn retired_merge(&self) -> Option<Vec<String>> {
@@ -3597,7 +3698,12 @@ impl Fold {
         let groups = self.groups.len() * size_of::<(u64, (u64, u64))>();
         let retired = self.retired.len() * size_of::<(u128, Retired)>();
         let facts = self.facts.capacity() * size_of::<StoredFact>();
-        self.resident_bytes() + owners + pages + chains + groups + retired + facts
+        let shelved = self
+            .shelved
+            .values()
+            .map(|shelf| size_of::<u64>() + shelf.held_bytes())
+            .sum::<usize>();
+        self.resident_bytes() + owners + pages + chains + groups + retired + facts + shelved
     }
 
     #[must_use]
@@ -4397,6 +4503,18 @@ impl Fold {
     }
 
     pub(crate) fn archived_blobs(&self, keep_fact: u64) -> BTreeSet<String> {
+        if self.blob_cold.is_some()
+            && !crate::sim::mutated(crate::sim::Mutation::ColdArchiveIndexed)
+        {
+            return self
+                .stored
+                .keys()
+                .filter(|key| !key.contains('\n'))
+                .chain(self.bodies.keys())
+                .chain(self.ahead.keys())
+                .cloned()
+                .collect();
+        }
         let cut = self.fact_cut(keep_fact);
         self.blob_keys(|seq| seq >= cut)
             .into_iter()
@@ -4804,7 +4922,7 @@ impl Fold {
         self.stored_shared(key).map(|value| &**value)
     }
 
-    pub(crate) fn stored_shared(&self, key: &str) -> Option<&Arc<str>> {
+    pub(crate) fn stored_shared(&self, key: &str) -> Option<&nanocode_durability_core::Text> {
         self.stored.get(key).or_else(|| self.dead.get(key))
     }
 
@@ -5379,7 +5497,9 @@ impl Fold {
                     turn: input.turn.clone(),
                 }
             }
-            InputKind::Steer { .. } => return Ok(()),
+            InputKind::Steer { .. } | InputKind::Harness | InputKind::AgentMessage(_) => {
+                return Ok(());
+            }
         };
         self.fold_in(&record, None)?;
         self.prompted_by(input, deferred);

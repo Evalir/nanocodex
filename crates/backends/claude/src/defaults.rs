@@ -1,4 +1,4 @@
-use nanocode_agent_core::{AgentHandle, NanocodeError, Result};
+use nanocode_agent_core::{AgentHandle, NanocodeError, Origin, Result};
 use nanocode_tool_host::{Tool, Tools};
 use nanocode_tools::ToolCollection as _;
 use std::{path::PathBuf, sync::Arc};
@@ -127,7 +127,7 @@ pub fn install_default_tools_with_executor(
         runner_pool,
         executor,
         &[],
-        false,
+        crate::claude_tools::InstallMode::default(),
         false,
     )
 }
@@ -143,9 +143,10 @@ pub(crate) fn install_default_tools_with_providers(
     runner_pool: Option<nanocode_tool_host::attachment::RunnerRouting>,
     executor: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
     providers: &[Arc<dyn nanocode_tool_host::runtime::DynamicToolProvider>],
-    headless: bool,
+    mode: crate::claude_tools::InstallMode,
     direct: bool,
 ) -> Result<crate::ClaudeTools> {
+    let headless = mode.headless;
     let jobs = Arc::new(crate::claude_bash::Jobs::with_subagents(&additive));
     let mut cwd = None;
     let selected = prepare(match selected {
@@ -197,11 +198,7 @@ pub(crate) fn install_default_tools_with_providers(
         .build()
         .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
     selected = selected.add_shared_tools(additive)?;
-    let delivery = match (
-        handle.root_session_id() != handle.session_id(),
-        headless,
-        direct,
-    ) {
+    let delivery = match (handle.origin() == Origin::Subagent, headless, direct) {
         (true, _, _) => crate::claude_bash::Delivery::EndsWithTurn,
         (false, true, true) => crate::claude_bash::Delivery::Merged,
         (false, true, false) => crate::claude_bash::Delivery::Held,
@@ -210,29 +207,39 @@ pub(crate) fn install_default_tools_with_providers(
     let bound = jobs.clone();
     let reaped = jobs.clone();
     let held = jobs.clone();
-    let tools = crate::claude_tools::install(&selected, workspace, handle, false)?
-        .adapter_shutdown(move || {
-            let jobs = jobs.clone();
-            async move {
-                jobs.shutdown().await;
-            }
-        })
-        .agent_bound(move |agent, steer| bound.bind(agent, steer, delivery));
+    let tools = crate::claude_tools::install(
+        &selected,
+        workspace,
+        handle,
+        crate::claude_tools::InstallMode {
+            headless: false,
+            host_reinvokes_root: mode.host_reinvokes_root,
+        },
+    )?
+    .adapter_shutdown(move || {
+        let jobs = jobs.clone();
+        async move {
+            jobs.shutdown().await;
+        }
+    })
+    .agent_bound(move |agent, steer| bound.bind(agent, steer, delivery));
     let tools = match cwd {
         Some(cwd) => tools.working_directory(cwd),
         None => tools,
     };
     let tools = match delivery {
-        crate::claude_bash::Delivery::Held => tools.turn_hold(move || held.hold()),
+        crate::claude_bash::Delivery::Held => tools.turn_hold(move |_| held.hold()),
         crate::claude_bash::Delivery::Merged => {
             let merged = held.clone();
-            tools.turn_hold(move || held.hold()).round_notices(move || {
-                merged
-                    .round_notices()
-                    .iter()
-                    .map(|notice| crate::notification::round_notice(notice))
-                    .collect()
-            })
+            tools
+                .turn_hold(move |_| held.hold())
+                .round_notices(move || {
+                    merged
+                        .round_notices()
+                        .iter()
+                        .map(|notice| crate::notification::round_notice(notice))
+                        .collect()
+                })
         }
         _ => tools,
     };

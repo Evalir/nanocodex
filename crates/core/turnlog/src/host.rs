@@ -211,6 +211,7 @@ macro_rules! ranges_read {
 }
 const RANGES: &str = ranges_read!("nanocode_log.seq");
 const RANGES_TEXT_ORDER: &str = ranges_read!("seq");
+const RANGES_SQLITE: &str = "SELECT CAST(seq AS TEXT), body FROM nanocode_log WHERE scope = ?1 AND seq IN (SELECT l.seq FROM json_each(?2) AS r CROSS JOIN nanocode_log AS l ON l.scope = ?1 AND l.seq >= CAST(json_extract(r.value, '$[0]') AS INTEGER) AND l.seq < CAST(json_extract(r.value, '$[1]') AS INTEGER)) ORDER BY seq";
 const APPEND: Dialects = [
     "INSERT INTO nanocode_log (scope, seq, body) SELECT ?1, CAST(?2 AS INTEGER), ?3 WHERE COALESCE((SELECT max(seq) FROM nanocode_log WHERE scope = ?1) < CAST(?2 AS INTEGER), true) RETURNING CAST(seq AS TEXT)",
     "INSERT INTO nanocode_log (scope, seq, body) SELECT $1::text, CAST($2::text AS BIGINT), $3::text WHERE COALESCE((SELECT max(seq) FROM nanocode_log WHERE scope = $1::text) < CAST($2::text AS BIGINT), true) ON CONFLICT (scope, seq) DO NOTHING RETURNING CAST(seq AS TEXT)",
@@ -276,6 +277,11 @@ impl<H: Sql + ?Sized> SqlLog<H> {
         migrated.assert_opens(COMPONENT, &MIGRATIONS);
         Self { host }
     }
+
+    pub const SCHEMA: nanocode_durability_core::Schema = nanocode_durability_core::Schema {
+        component: COMPONENT,
+        migrations: &MIGRATIONS,
+    };
 
     pub async fn migrate(host: &H) -> Result<Migrated, StoreError> {
         Migrated::migrate(host, COMPONENT, &MIGRATIONS).await
@@ -461,14 +467,28 @@ impl<H: Sql + ?Sized> SqlLog<H> {
             format!("{{{}}}", bounds.join(","))
         };
         let (from, to) = (list(|range| range.start), list(|range| range.end));
-        let sql = if crate::sim::mutated(crate::sim::Mutation::RangesTextOrder) {
-            RANGES_TEXT_ORDER
+        let pairs = format!(
+            "[{}]",
+            ranges
+                .iter()
+                .map(|range| format!("[{},{}]", range.start, range.end))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let statements = [if self.binary() {
+            SqlStatement {
+                sql: if crate::sim::mutated(crate::sim::Mutation::RangesTextOrder) {
+                    RANGES_TEXT_ORDER
+                } else {
+                    RANGES
+                },
+                params: vec![scope, &from, &to],
+            }
         } else {
-            RANGES
-        };
-        let statements = [SqlStatement {
-            sql,
-            params: vec![scope, &from, &to],
+            SqlStatement {
+                sql: RANGES_SQLITE,
+                params: vec![scope, &pairs],
+            }
         }];
         let answered = self
             .host
@@ -646,7 +666,7 @@ impl<H: Sql + Send + Sync + ?Sized> LogHost for SqlLog<H> {
                 return Ok(Vec::new());
             }
             self.prepare().await?;
-            if self.binary() && !crate::sim::mutated(crate::sim::Mutation::RangesPerStatement) {
+            if !crate::sim::mutated(crate::sim::Mutation::RangesPerStatement) {
                 return self.ranged(scope, ranges).await;
             }
             let bounds: Vec<(String, String)> = ranges
@@ -963,6 +983,55 @@ impl MemoryLog {
     #[must_use]
     pub fn copied(&self) -> Self {
         let memory = self.memory.read(Clone::clone);
+        Self {
+            memory: Atom::new(memory),
+        }
+    }
+
+    /// Every row and checkpoint this log holds, scope by scope in order, so a test can save the
+    /// log and open the same bytes again with [`MemoryLog::imaged`].
+    #[must_use]
+    pub fn image(&self) -> (Vec<(String, ScopeRows)>, Vec<(String, StoredCheckpoint)>) {
+        self.memory.read(|memory| {
+            let mut scopes: Vec<(String, ScopeRows)> = Vec::new();
+            for ((scope, seq), body) in memory.rows.iter() {
+                if scopes.last().is_none_or(|(last, _)| **last != **scope) {
+                    scopes.push((scope.to_string(), Vec::new()));
+                }
+                if let Some((_, rows)) = scopes.last_mut() {
+                    rows.push((*seq, body.to_string()));
+                }
+            }
+            let checkpoints = memory
+                .checkpoints
+                .iter()
+                .map(|(scope, saved)| (scope.to_string(), (**saved).clone()))
+                .collect();
+            (scopes, checkpoints)
+        })
+    }
+
+    /// A log holding the rows and checkpoints an [`MemoryLog::image`] saved.
+    #[must_use]
+    pub fn imaged(
+        scopes: Vec<(String, ScopeRows)>,
+        checkpoints: Vec<(String, StoredCheckpoint)>,
+    ) -> Self {
+        let memory = Memory {
+            rows: scopes
+                .into_iter()
+                .flat_map(|(scope, rows)| {
+                    let scope: Arc<str> = Arc::from(scope);
+                    rows.into_iter()
+                        .map(move |(seq, body)| ((Arc::clone(&scope), seq), Arc::from(body)))
+                })
+                .collect(),
+            checkpoints: checkpoints
+                .into_iter()
+                .map(|(scope, saved)| (Arc::from(scope), Arc::new(saved)))
+                .collect(),
+            writes: MemoryWrites::default(),
+        };
         Self {
             memory: Atom::new(memory),
         }

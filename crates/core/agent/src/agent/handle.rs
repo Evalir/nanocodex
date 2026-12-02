@@ -331,6 +331,7 @@ impl fmt::Debug for WeakAgent {
 pub struct AgentHandle {
     pub(super) session_id: Arc<str>,
     root_session_id: Arc<str>,
+    origin: crate::Origin,
     pub(super) model: crate::ModelSelection,
     native_model_id: Arc<str>,
     pub(super) native: Arc<dyn super::backend::AgentFactory>,
@@ -347,6 +348,7 @@ impl AgentHandle {
         let session_id: Arc<str> = session_id.into();
         Self {
             root_session_id: Arc::clone(&session_id),
+            origin: crate::Origin::Root,
             session_id,
             model: model.clone(),
             native_model_id: Arc::from(model.as_str()),
@@ -386,6 +388,16 @@ impl AgentHandle {
 
     pub fn root_session_id(&self) -> &str {
         &self.root_session_id
+    }
+
+    #[must_use]
+    pub const fn with_origin(mut self, origin: crate::Origin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub const fn origin(&self) -> crate::Origin {
+        self.origin
     }
 
     #[must_use]

@@ -337,7 +337,7 @@ impl Inner {
         running: TurnRunning,
     ) -> Result<TurnResult> {
         while self.ledger.steps_left(&self.session_id) > 0 {
-            let payload: Arc<RawValue> = RawValue::from_string(STEP_EVENT_PAYLOAD.to_owned())
+            let payload = RawValue::from_string(STEP_EVENT_PAYLOAD.to_owned())
                 .expect("the step event's payload is JSON")
                 .into();
             drop(events.publish_next(AgentEventKind::ModelCallStarted, payload));

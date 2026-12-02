@@ -811,6 +811,11 @@ pub struct Registry {
 struct JournalClaims {
     restored: nanocode_sync::Map<String, RestorationOutcome>,
     reserved: nanocode_sync::Map<String, nanocode_agent_core::backend::ChildJournal>,
+    facts: nanocode_sync::Map<String, ()>,
+    hosts: nanocode_sync::Map<String, Arc<crate::facts::Host>>,
+    sends: nanocode_sync::Map<(String, MessageId), (String, String)>,
+    open: nanocode_sync::Map<String, (String, serde_json::Value)>,
+    delivered: nanocode_sync::Map<String, Arc<std::collections::BTreeSet<(String, String, String)>>>,
 }
 
 pub type ParentResolver = Arc<dyn Fn(&str) -> Option<Agent> + Send + Sync>;
@@ -3659,6 +3664,9 @@ impl Registry {
     }
 
     fn store_for(&self, root_session_id: &str) -> Option<Arc<dyn SubagentStore>> {
+        if self.keeps_only_facts(root_session_id) {
+            return None;
+        }
         self.journals
             .read(|journals| journals.get(root_session_id).cloned())
             .or_else(|| Option::clone(&self.store.get()))
@@ -3703,11 +3711,164 @@ impl Registry {
         });
     }
 
+    #[must_use]
+    pub fn keeps_only_facts(&self, root_session_id: &str) -> bool {
+        self.claims
+            .read(|claims| claims.facts.contains_key(root_session_id))
+    }
+
+    pub fn keep_facts(&self, root_session_id: &str, host: crate::facts::Host) {
+        let host = Arc::new(host);
+        self.claims.update(|claims| {
+            claims.facts.insert(root_session_id.to_owned(), ());
+            claims
+                .hosts
+                .insert(root_session_id.to_owned(), Arc::clone(&host));
+        });
+    }
+
+    pub(crate) fn facts_host(&self, session_id: &str) -> Option<Arc<crate::facts::Host>> {
+        let root = self.root_of(session_id);
+        self.claims.read(|claims| claims.hosts.get(&root).cloned())
+    }
+
+    pub(crate) fn facts_child(&self, caller: &str, call: Option<&str>) -> Option<String> {
+        let call = call?;
+        (self.keeps_only_facts(&self.root_of(caller))
+            && !crate::sim::mutated(crate::sim::Mutation::FactsChildUnkeyed))
+        .then(|| crate::facts::child_state(caller, call))
+    }
+
+    pub(crate) fn facts_sent(&self, root_session_id: &str, id: MessageId, from: &str, call: &str) {
+        if !self
+            .claims
+            .read(|claims| claims.hosts.contains_key(root_session_id))
+        {
+            return;
+        }
+        self.claims.update(|claims| {
+            claims.sends.insert(
+                (root_session_id.to_owned(), id),
+                (from.to_owned(), call.to_owned()),
+            );
+        });
+    }
+
+    pub(crate) fn facts_reopened(&self, root_session_id: &str, tree: &crate::facts::Tree) {
+        let delivered = Arc::new(tree.delivered.clone());
+        let open: Vec<(String, (String, serde_json::Value))> = tree
+            .children
+            .iter()
+            .filter(|child| child.started)
+            .filter_map(|child| {
+                let (turn, value) = child.open.as_ref()?;
+                let value = serde_json::from_slice(value).ok()?;
+                Some((child.state.clone(), (turn.clone(), value)))
+            })
+            .collect();
+        self.claims.update(|claims| {
+            claims
+                .delivered
+                .insert(root_session_id.to_owned(), Arc::clone(&delivered));
+            for (state, turn) in &open {
+                claims.open.insert(state.clone(), turn.clone());
+            }
+        });
+    }
+
+    pub(crate) async fn facts_settled(
+        &self,
+        root_session_id: &str,
+        id: AgentId,
+        output: serde_json::Value,
+    ) {
+        let root = root_session_id.to_owned();
+        self.state
+            .call(move |state| {
+                if let Some(session) = state
+                    .scopes
+                    .get_mut(&root)
+                    .and_then(|scope| scope.sessions.get_mut(&id))
+                    .filter(|session| matches!(session.status, AgentStatus::Pending))
+                {
+                    session.status = AgentStatus::Completed { output };
+                }
+            })
+            .await;
+        self.changed();
+    }
+
+    pub(crate) fn facts_delivered(&self, session_id: &str, to: &str, call: &str) -> bool {
+        let root = self.root_of(session_id);
+        self.claims.read(|claims| {
+            claims.delivered.get(&root).is_some_and(|delivered| {
+                delivered.contains(&(to.to_owned(), session_id.to_owned(), call.to_owned()))
+            })
+        })
+    }
+
+    pub(crate) async fn agent_for_session(
+        &self,
+        root_session_id: &str,
+        session_id: &str,
+    ) -> Option<AgentId> {
+        let root = root_session_id.to_owned();
+        let session = session_id.to_owned();
+        self.state
+            .call(move |state| {
+                state
+                    .scopes
+                    .get(&root)?
+                    .topology
+                    .agent_for_session(&session)
+            })
+            .await
+    }
+
+    pub(crate) async fn facts_of(
+        &self,
+        root_session_id: &str,
+        id: AgentId,
+        messages: Vec<MessageId>,
+    ) -> Option<(Option<crate::facts::ChildOf>, Vec<(String, String)>)> {
+        let root = root_session_id.to_owned();
+        let of = self
+            .state
+            .call(move |state| {
+                let session = state.scopes.get(&root)?.sessions.get(&id)?;
+                let of = session
+                    .spawned
+                    .as_ref()
+                    .map(|spawned| crate::facts::ChildOf {
+                        agent_id: id,
+                        parent: spawned.session.clone(),
+                        call: spawned.call.clone(),
+                    });
+                Some(of)
+            })
+            .await?;
+        let sends = self.claims.update(|claims| {
+            messages
+                .iter()
+                .filter_map(|message| claims.sends.remove(&(root_session_id.to_owned(), *message)))
+                .collect()
+        });
+        Some((of, sends))
+    }
+
     fn adopt_journal(self: &Arc<Self>, handle: &AgentHandle) {
         let Some(journal) = handle.child_journal() else {
             return;
         };
         let root = handle.session_id().to_owned();
+        if journal.store().keeps_only_facts()
+            && !crate::sim::mutated(crate::sim::Mutation::FactsJournaled)
+        {
+            self.claims.update(|claims| {
+                claims.facts.insert(root.clone(), ());
+            });
+            return;
+        }
         let (ready, gate) = nanocode_sync::watch::channel(RestorationState::Loading);
         let Some(journal) = self.claims.try_update(|claims| {
             if claims.restored.contains_key(&root) {
@@ -4958,12 +5119,62 @@ impl Registry {
                 Ok(result) => result,
                 Err(error) => Err(std::io::Error::other(error.to_string())),
             };
-            resumed.push((id, result));
+            if let Some(result) = result.transpose() {
+                resumed.push((id, result));
+            }
         }
         resumed
     }
 
     async fn resume_one(
+        self: &Arc<Self>,
+        root_session_id: &str,
+        id: AgentId,
+    ) -> std::io::Result<Option<MessageReceipt>> {
+        let result = match self.follow_restored(root_session_id, id).await {
+            Ok(true) => Ok(None),
+            Ok(false) => self
+                .send_resume_message(root_session_id, id)
+                .await
+                .map(Some),
+            Err(error) => Err(error),
+        };
+        self.pending_resume.update(|pending| {
+            if let Some(ids) = pending.get_mut(root_session_id) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    pending.remove(root_session_id);
+                }
+            }
+        });
+        self.changed();
+        result
+    }
+
+    async fn follow_restored(
+        self: &Arc<Self>,
+        root_session_id: &str,
+        id: AgentId,
+    ) -> std::io::Result<bool> {
+        if self.pending_turns.get().is_none()
+            || crate::sim::mutated(crate::sim::Mutation::RemoteResumeMessaged)
+        {
+            return Ok(false);
+        }
+        let target = self
+            .rehydrate(root_session_id, id, MessagePurpose::Coordinate)
+            .await?;
+        let root = root_session_id.to_owned();
+        let harness = self
+            .state
+            .call(move |state| state.harness_in_scope(&root, id))
+            .await?;
+        let followed = harness.follow(self.capacity.overdraw()).await;
+        drop(target);
+        followed
+    }
+
+    async fn send_resume_message(
         self: &Arc<Self>,
         root_session_id: &str,
         id: AgentId,
@@ -4982,26 +5193,15 @@ impl Registry {
                     .unwrap_or_else(|| durable::RESUME_MESSAGE.to_owned())
             })
             .await;
-        let result = self
-            .send_message_restored(
-                root_session_id,
-                id,
-                MessagePriority::Deferred,
-                MessagePurpose::Coordinate,
-                None,
-                message,
-            )
-            .await;
-        self.pending_resume.update(|pending| {
-            if let Some(ids) = pending.get_mut(root_session_id) {
-                ids.remove(&id);
-                if ids.is_empty() {
-                    pending.remove(root_session_id);
-                }
-            }
-        });
-        self.changed();
-        result
+        self.send_message_restored(
+            root_session_id,
+            id,
+            MessagePriority::Deferred,
+            MessagePurpose::Coordinate,
+            None,
+            message,
+        )
+        .await
     }
 
     async fn fail_unresumable(&self, root_session_id: &str, id: AgentId, mut error: String) {
@@ -5436,10 +5636,7 @@ impl Registry {
             .await?;
         let durable = match outcome {
             SubmissionOutcome::Accepted { .. } => match self.persist_durably(&root).await {
-                Ok(()) => {
-                    self.notify_submitted(session_id).await;
-                    true
-                }
+                Ok(()) => true,
                 Err(error) if is_fenced(&error) => {
                     nanocode_trace::debug!(%error, %root, "accepted subagent result is not journaled: another process owns the journal");
                     self.changed();
@@ -5453,6 +5650,9 @@ impl Registry {
             },
             SubmissionOutcome::Superseded => false,
         };
+        if matches!(outcome, SubmissionOutcome::Accepted { .. }) {
+            self.notify_submitted(session_id, durable).await;
+        }
         Ok((outcome, durable))
     }
 
@@ -5460,7 +5660,7 @@ impl Registry {
         journal::persist_durably(self, root_session_id).await
     }
 
-    async fn notify_submitted(&self, session_id: &str) {
+    async fn notify_submitted(&self, session_id: &str, durable: bool) {
         let session = session_id.to_owned();
         let harness = self
             .state
@@ -5472,7 +5672,12 @@ impl Registry {
             })
             .await;
         if let Some(harness) = harness {
-            harness.submitted();
+            if durable {
+                harness.submitted();
+            }
+            if !crate::sim::mutated(crate::sim::Mutation::SubmitKeepsTurn) {
+                harness.end_after_tools().await;
+            }
         }
     }
 
@@ -6283,35 +6488,48 @@ impl Registry {
         id: AgentId,
         session_id: &str,
     ) -> std::io::Result<Option<(String, serde_json::Value)>> {
-        if let Some(resolver) = Option::clone(&self.pending_turns.get()) {
-            let scope = root.to_owned();
-            let resuming = self
-                .state
-                .call(move |state| {
-                    state
-                        .scopes
-                        .get(&scope)
-                        .and_then(|scope| scope.sessions.get(&id))
-                        .is_some_and(|session| session.resume_attempts > 0)
-                })
-                .await;
-            let mut attempt = 0_u32;
-            while let Some(pending) = resuming.then(|| resolver(session_id)).flatten() {
-                match pending.await {
-                    Ok(pending) => return Ok(pending),
-                    Err(error) => {
-                        attempt = attempt.saturating_add(1);
-                        let delay = completion_retry_delay(attempt);
-                        nanocode_trace::warn!(%error, session_id, ?delay, "the pending turn of a restored subagent did not answer; retrying");
-                        platform::sleep(delay).await;
-                    }
-                }
-            }
+        if let Some(pending) = self.remote_pending_turn(root, id, session_id).await {
+            return Ok(pending);
         }
         match self.store_for(root) {
             Some(store) => store.pending_turn(session_id).await,
-            None => Ok(None),
+            None => Ok(self
+                .claims
+                .update(|claims| claims.open.remove(session_id))),
         }
+    }
+
+    pub(super) async fn remote_pending_turn(
+        &self,
+        root: &str,
+        id: AgentId,
+        session_id: &str,
+    ) -> Option<Option<(String, serde_json::Value)>> {
+        let resolver = Option::clone(&self.pending_turns.get())?;
+        let scope = root.to_owned();
+        let resuming = self
+            .state
+            .call(move |state| {
+                state
+                    .scopes
+                    .get(&scope)
+                    .and_then(|scope| scope.sessions.get(&id))
+                    .is_some_and(|session| session.resume_attempts > 0)
+            })
+            .await;
+        let mut attempt = 0_u32;
+        while let Some(pending) = resuming.then(|| resolver(session_id)).flatten() {
+            match pending.await {
+                Ok(pending) => return Some(pending),
+                Err(error) => {
+                    attempt = attempt.saturating_add(1);
+                    let delay = completion_retry_delay(attempt);
+                    nanocode_trace::warn!(%error, session_id, ?delay, "the pending turn of a restored subagent did not answer; retrying");
+                    platform::sleep(delay).await;
+                }
+            }
+        }
+        None
     }
 
     pub(super) async fn harness_turn_started(

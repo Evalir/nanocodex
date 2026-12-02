@@ -21,7 +21,19 @@ pub(super) async fn prepare_tool_images(
     };
     for block in blocks.iter_mut().filter(|block| block["type"] == "image") {
         match block["source"]["type"].as_str() {
-            Some("url") if is_blob(&block["source"]) => {}
+            Some("url") if is_blob(&block["source"]) => {
+                if images.is_inlined() {
+                    let url = block["source"]["url"].as_str().unwrap_or_default();
+                    let data = images
+                        .inline(url)
+                        .await
+                        .map_err(agent_store_error)?
+                        .unwrap_or_default();
+                    let (media_type, data) = base64_data_url(&data).unwrap_or_default();
+                    block["source"] =
+                        json!({"type": "base64", "media_type": media_type, "data": data});
+                }
+            }
             Some("url") => *block = json!({"type": "text", "text": IMAGE_URL_UNSUPPORTED}),
             Some("base64") => {
                 let data = match block["source"]["data"].take() {

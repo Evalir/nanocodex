@@ -2,7 +2,7 @@ use crate::{
     model::{Corrupt, Digest, Entry, Manifest, Refusal},
     objects::Objects,
     sim::{Mutation, mutated},
-    store::{Batch, Blob, Failure, Store},
+    store::{Batch, Blob, Failure, NoRoots, Roots, Store},
 };
 use nanocode_bytes::Bytes;
 use nanocode_durability_core::{
@@ -131,13 +131,13 @@ const PAGE: Dialects = [
 ];
 
 const UNMARK: Dialects = [
-    "UPDATE nanocode_workspace_blobs SET orphaned = NULL WHERE digest IN (SELECT digest FROM nanocode_workspace_blobs WHERE digest > ?1 ORDER BY digest LIMIT CAST(?2 AS INTEGER)) AND orphaned IS NOT NULL AND EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) RETURNING digest",
-    "UPDATE nanocode_workspace_blobs SET orphaned = NULL FROM (SELECT digest FROM nanocode_workspace_blobs WHERE digest > $1::text ORDER BY digest LIMIT CAST($2::text AS BIGINT)) AS page WHERE nanocode_workspace_blobs.digest = page.digest AND nanocode_workspace_blobs.orphaned IS NOT NULL AND EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) RETURNING nanocode_workspace_blobs.digest",
+    "UPDATE nanocode_workspace_blobs SET orphaned = NULL WHERE digest IN (SELECT digest FROM nanocode_workspace_blobs WHERE digest > ?1 ORDER BY digest LIMIT CAST(?2 AS INTEGER)) AND orphaned IS NOT NULL AND (EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) OR digest IN (SELECT value FROM json_each(?3))) RETURNING digest",
+    "UPDATE nanocode_workspace_blobs SET orphaned = NULL FROM (SELECT digest FROM nanocode_workspace_blobs WHERE digest > $1::text ORDER BY digest LIMIT CAST($2::text AS BIGINT)) AS page WHERE nanocode_workspace_blobs.digest = page.digest AND nanocode_workspace_blobs.orphaned IS NOT NULL AND (EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) OR nanocode_workspace_blobs.digest IN (SELECT jsonb_array_elements_text($3::text::jsonb))) RETURNING nanocode_workspace_blobs.digest",
 ];
 
 const MARK: Dialects = [
-    "UPDATE nanocode_workspace_blobs SET orphaned = CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) WHERE digest IN (SELECT digest FROM nanocode_workspace_blobs WHERE digest > ?1 ORDER BY digest LIMIT CAST(?2 AS INTEGER)) AND orphaned IS NULL AND data NOT LIKE '@gone:%' AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) RETURNING digest",
-    "UPDATE nanocode_workspace_blobs SET orphaned = CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) FROM (SELECT digest FROM nanocode_workspace_blobs WHERE digest > $1::text ORDER BY digest LIMIT CAST($2::text AS BIGINT)) AS page WHERE nanocode_workspace_blobs.digest = page.digest AND nanocode_workspace_blobs.orphaned IS NULL AND nanocode_workspace_blobs.data NOT LIKE '@gone:%' AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) RETURNING nanocode_workspace_blobs.digest",
+    "UPDATE nanocode_workspace_blobs SET orphaned = CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) WHERE digest IN (SELECT digest FROM nanocode_workspace_blobs WHERE digest > ?1 ORDER BY digest LIMIT CAST(?2 AS INTEGER)) AND orphaned IS NULL AND data NOT LIKE '@gone:%' AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) AND digest NOT IN (SELECT value FROM json_each(?3)) RETURNING digest",
+    "UPDATE nanocode_workspace_blobs SET orphaned = CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) FROM (SELECT digest FROM nanocode_workspace_blobs WHERE digest > $1::text ORDER BY digest LIMIT CAST($2::text AS BIGINT)) AS page WHERE nanocode_workspace_blobs.digest = page.digest AND nanocode_workspace_blobs.orphaned IS NULL AND nanocode_workspace_blobs.data NOT LIKE '@gone:%' AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) AND nanocode_workspace_blobs.digest NOT IN (SELECT jsonb_array_elements_text($3::text::jsonb)) RETURNING nanocode_workspace_blobs.digest",
 ];
 
 const MARK_ANY: Dialects = [
@@ -146,8 +146,8 @@ const MARK_ANY: Dialects = [
 ];
 
 const PURGE: Dialects = [
-    "DELETE FROM nanocode_workspace_blobs WHERE digest IN (SELECT digest FROM nanocode_workspace_blobs WHERE orphaned IS NOT NULL AND orphaned < CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) - CAST(?1 AS INTEGER) ORDER BY orphaned, digest LIMIT CAST(?2 AS INTEGER)) AND orphaned < CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) - CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) RETURNING digest",
-    "DELETE FROM nanocode_workspace_blobs USING (SELECT digest FROM nanocode_workspace_blobs WHERE orphaned IS NOT NULL AND orphaned < CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) - CAST($1::text AS BIGINT) ORDER BY orphaned, digest LIMIT CAST($2::text AS BIGINT)) AS dead WHERE nanocode_workspace_blobs.digest = dead.digest AND nanocode_workspace_blobs.orphaned < CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) - CAST($1::text AS BIGINT) AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) RETURNING nanocode_workspace_blobs.digest",
+    "DELETE FROM nanocode_workspace_blobs WHERE digest IN (SELECT digest FROM nanocode_workspace_blobs WHERE orphaned IS NOT NULL AND orphaned < CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) - CAST(?1 AS INTEGER) ORDER BY orphaned, digest LIMIT CAST(?2 AS INTEGER)) AND orphaned < CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER) - CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) AND digest NOT IN (SELECT value FROM json_each(?3)) RETURNING digest",
+    "DELETE FROM nanocode_workspace_blobs USING (SELECT digest FROM nanocode_workspace_blobs WHERE orphaned IS NOT NULL AND orphaned < CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) - CAST($1::text AS BIGINT) ORDER BY orphaned, digest LIMIT CAST($2::text AS BIGINT)) AS dead WHERE nanocode_workspace_blobs.digest = dead.digest AND nanocode_workspace_blobs.orphaned < CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) - CAST($1::text AS BIGINT) AND NOT EXISTS (SELECT 1 FROM nanocode_workspace_refs WHERE nanocode_workspace_refs.digest = nanocode_workspace_blobs.digest) AND nanocode_workspace_blobs.digest NOT IN (SELECT jsonb_array_elements_text($3::text::jsonb)) RETURNING nanocode_workspace_blobs.digest",
 ];
 
 const PURGE_ANY: Dialects = [
@@ -357,6 +357,11 @@ fn json(values: Vec<Value>) -> String {
 impl SqlStore {
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
 
+    pub const SCHEMA: nanocode_durability_core::Schema = nanocode_durability_core::Schema {
+        component: COMPONENT,
+        migrations: &MIGRATIONS,
+    };
+
     pub async fn migrate(host: &dyn Sql) -> Result<Migrated, Failure> {
         Migrated::migrate(host, COMPONENT, &MIGRATIONS)
             .await
@@ -473,8 +478,28 @@ impl SqlStore {
         grace_ms: u64,
         limit: usize,
     ) -> Result<Collected, Failure> {
+        self.collect_rooted(after, grace_ms, limit, &NoRoots).await
+    }
+
+    pub async fn collect_rooted(
+        &self,
+        after: &str,
+        grace_ms: u64,
+        limit: usize,
+        roots: &dyn Roots,
+    ) -> Result<Collected, Failure> {
+        let mut rooted: Vec<String> = roots
+            .roots()
+            .await?
+            .iter()
+            .map(Digest::hex)
+            .collect();
+        rooted.sort_unstable();
+        rooted.dedup();
+        let rooted = json(rooted.into_iter().map(Value::String).collect());
         let (limit_text, grace) = (limit.to_string(), grace_ms.to_string());
         let page = vec![after, limit_text.as_str()];
+        let held = vec![after, limit_text.as_str(), rooted.as_str()];
         let ignores = mutated(Mutation::SqlSweepIgnoresRefs);
         let statements = [
             SqlStatement {
@@ -483,15 +508,29 @@ impl SqlStore {
             },
             SqlStatement {
                 sql: self.pick(&UNMARK),
-                params: page.clone(),
+                params: held.clone(),
             },
-            SqlStatement {
-                sql: self.pick(if ignores { &MARK_ANY } else { &MARK }),
-                params: page,
+            if ignores {
+                SqlStatement {
+                    sql: self.pick(&MARK_ANY),
+                    params: page,
+                }
+            } else {
+                SqlStatement {
+                    sql: self.pick(&MARK),
+                    params: held,
+                }
             },
-            SqlStatement {
-                sql: self.pick(if ignores { &PURGE_ANY } else { &PURGE }),
-                params: vec![&grace, &limit_text],
+            if ignores {
+                SqlStatement {
+                    sql: self.pick(&PURGE_ANY),
+                    params: vec![&grace, &limit_text],
+                }
+            } else {
+                SqlStatement {
+                    sql: self.pick(&PURGE),
+                    params: vec![&grace, &limit_text, &rooted],
+                }
             },
         ];
         let results = self

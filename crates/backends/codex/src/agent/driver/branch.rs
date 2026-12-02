@@ -173,6 +173,106 @@ impl BranchSpawner {
         parent: &execution::Execution,
         child: Option<&str>,
     ) -> Result<(Agent, AgentEvents)> {
+        let (spawner, session_id) = self.clean_child(
+            parent_session_id,
+            model,
+            thinking,
+            reasoning_mode,
+            service_tier,
+            stateless_http,
+            host_context,
+            parent,
+            child,
+        )?;
+        let service = (spawner.service_factory)(Arc::clone(&spawner.config));
+        spawn_agent_driver(
+            spawner,
+            session_id,
+            workspace,
+            service,
+            None,
+            crate::session::SessionStart::New(crate::Origin::Subagent),
+        )
+    }
+
+    pub(super) async fn spawn_facts(
+        mut self,
+        store: nanocode_durability::SharedStore,
+        session_id: SessionId,
+        workspace: Option<Arc<str>>,
+    ) -> Result<(Agent, AgentEvents)> {
+        let (opened, journal) =
+            crate::durability::open_child(store, session_id.to_string()).await?;
+        self.child_journal = Some(journal);
+        self.execution.set_policy(opened.policy);
+        let Some(snapshot) = opened.snapshot else {
+            let service = (self.service_factory)(Arc::clone(&self.config));
+            return spawn_agent_driver(
+                self,
+                session_id,
+                workspace,
+                service,
+                None,
+                crate::session::SessionStart::New(crate::Origin::Subagent),
+            );
+        };
+        let mut config = (*self.config).clone();
+        if let Some(thinking) = snapshot.thinking() {
+            config.thinking = thinking;
+        }
+        if let Some(service_tier) = snapshot.service_tier() {
+            config.service_tier = service_tier;
+        }
+        if let Some(reasoning_mode) = snapshot.reasoning_mode() {
+            config.reasoning_mode = reasoning_mode;
+        }
+        if let Some(settings) = opened.settings {
+            config.thinking = settings.thinking;
+            config.service_tier = settings.service_tier;
+            config.reasoning_mode = settings.reasoning_mode;
+        }
+        validate_model_thinking(config.model, config.thinking)?;
+        validate_model_reasoning_mode(config.model, config.reasoning_mode)?;
+        self.config = Arc::new(config);
+        self.restored_snapshot = Some(snapshot.clone());
+        let resume = snapshot.into_resume()?;
+        let resolved = self
+            .context_source
+            .resolve_workspace(Some(&resume.workspace))?;
+        if resolved != resume.workspace {
+            return Err(NanocodeError::InvalidCheckpoint(
+                "child workspace no longer resolves to the stored location".into(),
+            ));
+        }
+        self.lineage_id = Arc::clone(&resume.lineage_id);
+        self.prompt_cache_key = Some(Arc::clone(&resume.prompt_cache_key));
+        let workspace = Some(Arc::<str>::from(resume.workspace.as_str()));
+        let initial =
+            InitialResume::from_resume(resume).provided_by(Arc::clone(&self.provider_session_id));
+        let service = (self.service_factory)(Arc::clone(&self.config));
+        spawn_agent_driver(
+            self,
+            session_id,
+            workspace,
+            service,
+            Some(initial),
+            crate::session::SessionStart::Restore,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn clean_child(
+        &self,
+        parent_session_id: &str,
+        model: Model,
+        thinking: Thinking,
+        reasoning_mode: ReasoningMode,
+        service_tier: ServiceTier,
+        stateless_http: bool,
+        host_context: Option<Arc<str>>,
+        parent: &execution::Execution,
+        child: Option<&str>,
+    ) -> Result<(Self, SessionId)> {
         let session_id = match child {
             Some(child) => child.parse::<SessionId>().map_err(|error| {
                 NanocodeError::InvalidRequest(format!("child session id {child}: {error}"))
@@ -239,15 +339,7 @@ impl BranchSpawner {
             service_factory: Arc::clone(&self.service_factory),
             initial_developer_messages: Vec::new(),
         };
-        let service = (spawner.service_factory)(Arc::clone(&spawner.config));
-        spawn_agent_driver(
-            spawner,
-            session_id,
-            workspace,
-            service,
-            None,
-            crate::session::SessionStart::New(crate::Origin::Subagent),
-        )
+        Ok((spawner, session_id))
     }
 
     pub(super) fn restore_child(

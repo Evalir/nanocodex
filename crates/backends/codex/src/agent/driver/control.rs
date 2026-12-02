@@ -320,6 +320,21 @@ pub(super) async fn begin_shutdown(
     stop_queued_turns(queued_turns);
 }
 
+fn spawn_facts_child(
+    child: BranchSpawner,
+    store: nanocode_durability::SharedStore,
+    session_id: SessionId,
+    workspace: Option<Arc<str>>,
+    result: oneshot::Sender<Result<(Agent, AgentEvents)>>,
+) {
+    let task = async move {
+        drop(result.send(child.spawn_facts(store, session_id, workspace).await));
+    };
+    if let Err(error) = crate::agent::executor::spawn_driver(Box::pin(task)) {
+        nanocode_trace::warn!(target: "nanocode", %error, "facts-only child could not start");
+    }
+}
+
 fn spawn_side_question(
     latest: Option<&Arc<CommittedSession>>,
     spawner: &BranchSpawner,
@@ -435,51 +450,41 @@ pub(super) fn handle_idle_command(
         } => {
             let stateless_http = options.stateless_http;
             let child = options.session_id.clone();
-            let outcome = options
-                .validate_harness()
-                .and_then(|()| {
-                    if options
-                        .selected_family()
-                        .is_some_and(|family| family != crate::HarnessFamily::Codex)
-                    {
-                        return Err(NanocodeError::InvalidRequest(
-                            "selected harness requires a configured child factory".into(),
-                        ));
-                    }
+            let facts = execution.facts_store().filter(|_| restore.is_none());
+            let settings = options.validate_harness().and_then(|()| {
+                if options
+                    .selected_family()
+                    .is_some_and(|family| family != crate::HarnessFamily::Codex)
+                {
+                    return Err(NanocodeError::InvalidRequest(
+                        "selected harness requires a configured child factory".into(),
+                    ));
+                }
 
-                    let resolved = options.resolve(
-                        crate::ModelSelection::Codex(defaults.model),
-                        defaults.thinking,
-                    )?;
-                    let Some(model) = resolved
-                        .selected_harness_model()
-                        .and_then(|model| model.as_codex())
-                    else {
-                        return Err(NanocodeError::InvalidRequest(
-                            "selected harness requires a configured child factory".into(),
-                        ));
-                    };
-                    let thinking = resolved.thinking.unwrap_or(defaults.thinking);
-                    let reasoning_mode = crate::ModelSelection::Codex(model)
-                        .capabilities(crate::ModelTransport::Native)
-                        .normalize_reasoning_mode(
-                            resolved.selected_reasoning_mode().unwrap_or_default(),
-                        );
-                    validate_model_thinking(model, thinking)?;
-                    Ok((model, thinking, reasoning_mode))
-                })
-                .and_then(|(model, thinking, reasoning_mode)| {
-                    if let Some(snapshot) = restore {
-                        return spawner.restore_child(
-                            *snapshot,
-                            workspace,
-                            session_id,
-                            host_context,
-                            execution,
-                        );
-                    }
-                    spawner.spawn_clean(
-                        workspace,
+                let resolved = options.resolve(
+                    crate::ModelSelection::Codex(defaults.model),
+                    defaults.thinking,
+                )?;
+                let Some(model) = resolved
+                    .selected_harness_model()
+                    .and_then(|model| model.as_codex())
+                else {
+                    return Err(NanocodeError::InvalidRequest(
+                        "selected harness requires a configured child factory".into(),
+                    ));
+                };
+                let thinking = resolved.thinking.unwrap_or(defaults.thinking);
+                let reasoning_mode = crate::ModelSelection::Codex(model)
+                    .capabilities(crate::ModelTransport::Native)
+                    .normalize_reasoning_mode(
+                        resolved.selected_reasoning_mode().unwrap_or_default(),
+                    );
+                validate_model_thinking(model, thinking)?;
+                Ok((model, thinking, reasoning_mode))
+            });
+            if let Some(store) = facts {
+                let child = settings.and_then(|(model, thinking, reasoning_mode)| {
+                    spawner.clean_child(
                         session_id,
                         model,
                         thinking,
@@ -491,6 +496,37 @@ pub(super) fn handle_idle_command(
                         child.as_deref(),
                     )
                 });
+                match child {
+                    Ok((child, child_session_id)) => {
+                        spawn_facts_child(child, store, child_session_id, workspace, result);
+                    }
+                    Err(error) => drop(result.send(Err(error))),
+                }
+                return;
+            }
+            let outcome = settings.and_then(|(model, thinking, reasoning_mode)| {
+                if let Some(snapshot) = restore {
+                    return spawner.restore_child(
+                        *snapshot,
+                        workspace,
+                        session_id,
+                        host_context,
+                        execution,
+                    );
+                }
+                spawner.spawn_clean(
+                    workspace,
+                    session_id,
+                    model,
+                    thinking,
+                    reasoning_mode,
+                    defaults.service_tier,
+                    stateless_http,
+                    host_context.or_else(|| spawner.host_context.as_ref().map(Arc::clone)),
+                    execution,
+                    child.as_deref(),
+                )
+            });
             drop(result.send(outcome));
         }
         Command::SpawnBatch {

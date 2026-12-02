@@ -49,13 +49,21 @@ async fn append_admitted(
         {
             return Ok(Noticed::Appended(None));
         }
+        if let Some(prefix) = prefix.as_deref() {
+            snapshot
+                .developer_notices
+                .retain(|(_, queued)| !queued.starts_with(prefix));
+        }
         snapshot
             .developer_notices
             .push((nanocode_platform::uuid_v7().to_string(), text.clone()));
         let owner = Arc::clone(&state);
+        let superseded = prefix.clone();
         if let Some(noticed) = state
             .session
-            .persist_at(seen, move || Box::pin(persist_notice(owner, snapshot)))
+            .persist_at(seen, move || {
+                Box::pin(persist_notice(owner, snapshot, superseded))
+            })
             .await?
         {
             return noticed;
@@ -63,7 +71,11 @@ async fn append_admitted(
     }
 }
 
-async fn persist_notice(state: Arc<State>, snapshot: Snapshot) -> Result<Noticed> {
+async fn persist_notice(
+    state: Arc<State>,
+    snapshot: Snapshot,
+    superseded: Option<String>,
+) -> Result<Noticed> {
     let notice = snapshot
         .developer_notices
         .last()
@@ -91,9 +103,10 @@ async fn persist_notice(state: Arc<State>, snapshot: Snapshot) -> Result<Noticed
                 )
                 .await?;
             policy.complete_step(operation, step, Value::Null).await?;
-        } else if let Err(error) = policy
-            .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
-            .await
+        } else if policy.journals_continuation()
+            && let Err(error) = policy
+                .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
+                .await
         {
             if error.execution_policy_disposition()
                 == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
@@ -104,6 +117,9 @@ async fn persist_notice(state: Arc<State>, snapshot: Snapshot) -> Result<Noticed
         }
     }
     state.developer_notices.update(|queued| {
+        if let Some(prefix) = superseded.as_deref() {
+            queued.retain(|(id, text)| id == &notice.0 || !text.starts_with(prefix));
+        }
         if !queued.iter().any(|(id, _)| id == &notice.0) {
             queued.push(notice.clone());
         }

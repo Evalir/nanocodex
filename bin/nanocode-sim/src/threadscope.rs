@@ -99,7 +99,8 @@ const SCOPE_MUTATIONS: [ScopeMutation; 3] = [
     ScopeMutation::AdoptInRequest,
 ];
 
-const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 22] = [
+const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 24] = [
+    ("run_keeps_turns", TurnLogMutation::RunKeepsTurns),
     (
         "snapshot_resets_recovery",
         TurnLogMutation::SnapshotResetsRecovery,
@@ -143,9 +144,13 @@ const TURN_LOG_MUTATIONS: [(&str, TurnLogMutation); 22] = [
         TurnLogMutation::SnapshotCostIgnored,
     ),
     ("load_reads_dropped", TurnLogMutation::LoadReadsDropped),
+    (
+        "unindexed_interiors_unloaded",
+        TurnLogMutation::UnindexedInteriorsUnloaded,
+    ),
 ];
 
-const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [
+const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 4] = [
     (
         "agent_reopen_reads_history",
         ClaudeMutation::AgentReopenReadsHistory,
@@ -158,6 +163,7 @@ const CLAUDE_MUTATIONS: [(&str, ClaudeMutation); 3] = [
         "first_turn_rehydrates_conversation",
         ClaudeMutation::FirstTurnRehydratesConversation,
     ),
+    ("kept_tools_stay_static", ClaudeMutation::KeptToolsStayStatic),
 ];
 
 const DURABILITY_MUTATIONS: [(&str, DurabilityMutation); 1] = [(
@@ -2250,9 +2256,31 @@ fn seeded(seed: u64, mutation: ThreadScopeMutation, time: &Arc<Clock>, twice: bo
         }
     }
     if world.wrong.read(Option::is_none) {
+        let mut paged = Rng::derive(seed, "thread_scope-tail-layouts");
+        let tail = self::world(&mut paged, time);
+        crate::threadtail::run_released(&mut paged, &tail);
+        if let Some(wrong) = tail.wrong.read(Clone::clone) {
+            flag(&world.wrong, format!("with paged layouts: {wrong}"));
+        }
+        if world.wrong.read(Option::is_none) {
+            let defaults = self::world(&mut paged, time);
+            crate::threadtail::defaults_released(&mut paged, &defaults);
+            if let Some(wrong) = defaults.wrong.read(Clone::clone) {
+                flag(&world.wrong, format!("with paged layouts: {wrong}"));
+            }
+        }
+    }
+    if world.wrong.read(Option::is_none) {
         let runs = self::world(&mut rng, time);
         crate::threadtail::runs(&mut rng, &runs);
         if let Some(wrong) = runs.wrong.read(Clone::clone) {
+            flag(&world.wrong, wrong);
+        }
+    }
+    if world.wrong.read(Option::is_none) {
+        let flip = self::world(&mut rng, time);
+        crate::threadtail::flipped(&mut rng, &flip);
+        if let Some(wrong) = flip.wrong.read(Clone::clone) {
             flag(&world.wrong, wrong);
         }
     }

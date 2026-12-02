@@ -93,6 +93,14 @@ pub enum InputKind {
     Prompt,
     Steer { message_id: Option<String> },
     Edit { edit_id: String },
+    Harness,
+    AgentMessage(Box<AgentMessageInput>),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AgentMessageInput {
+    pub from: String,
+    pub message_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

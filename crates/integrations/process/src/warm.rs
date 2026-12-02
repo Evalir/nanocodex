@@ -121,7 +121,7 @@ impl Idle {
             move || {
                 child
                     .try_wait()
-                    .map(|status| status.map(process::exit_code))
+                    .map(|status| status.map(process::Completion::piped))
             },
             pid,
             true,

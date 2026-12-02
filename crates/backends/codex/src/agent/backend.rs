@@ -49,6 +49,7 @@ pub(super) struct LocalLifecycle {
 
     pub(super) initial_ready: Arc<nanocode_sync::Slot<oneshot::Receiver<Result<()>>>>,
     pub(super) images: ImageHistory,
+    pub(super) ending_turn: Arc<nanocode_sync::Atom<Option<u64>>>,
 }
 
 async fn store_prompt_images(images: &ImageHistory, prompt: &mut Prompt) -> Result<()> {
@@ -304,6 +305,11 @@ impl LifecycleBackend for LocalLifecycle {
             })
             .await
         })
+    }
+
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        self.ending_turn.set(Some(key.0));
+        Box::pin(async { Ok(()) })
     }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {

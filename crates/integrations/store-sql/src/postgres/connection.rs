@@ -4,7 +4,9 @@ use crate::postgres::{
     stream::Stream,
     wire::{self, Body, Inbox, tag},
 };
-use nanocode_durability_core::{Settle, SqlRow, SqlStatement};
+use nanocode_durability_core::{
+    Settle, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
+};
 use nanocode_sync::SwapOption;
 use rustls::ClientConfig;
 use std::{
@@ -55,7 +57,33 @@ pub struct PgCancel {
     secret: Vec<u8>,
 }
 
-type StatementKey = (&'static str, usize);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Signature {
+    Text(usize),
+    Typed(Box<[u32]>),
+}
+
+type StatementKey = (&'static str, Signature);
+
+#[derive(Clone, Copy)]
+enum Bound<'p> {
+    Text(&'p [&'p str]),
+    Typed(&'p [SqlParam<'p>]),
+}
+
+enum Work<'s, 'k> {
+    Collect(&'s [SqlStatement<'s>]),
+    Stream(&'s [SqlQuery<'s>], &'k mut dyn SqlSink),
+}
+
+enum Rows<'k> {
+    Collect,
+    Stream {
+        sink: &'k mut dyn SqlSink,
+        first: usize,
+        statements: usize,
+    },
+}
 
 pub struct PgConnection {
     stream: Stream,
@@ -71,7 +99,9 @@ pub struct PgConnection {
 
 struct Answer {
     results: Vec<Vec<SqlRow>>,
+    completed: usize,
     error: Option<DatabaseError>,
+    refused: Option<StoreError>,
     status: u8,
 }
 
@@ -249,7 +279,10 @@ impl PgConnection {
         settle: Settle,
         statements: &[SqlStatement<'_>],
     ) -> Result<Vec<Vec<SqlRow>>, PgError> {
-        self.settled(settle, None, statements).await
+        let answer = self
+            .settled(settle, None, Work::Collect(statements))
+            .await?;
+        Ok(answer.results)
     }
 
     pub async fn bounded(
@@ -258,15 +291,45 @@ impl PgConnection {
         bounds: PgBounds,
         statements: &[SqlStatement<'_>],
     ) -> Result<Vec<Vec<SqlRow>>, PgError> {
-        self.settled(settle, Some(bounds), statements).await
+        let answer = self
+            .settled(settle, Some(bounds), Work::Collect(statements))
+            .await?;
+        Ok(answer.results)
+    }
+
+    pub(super) async fn streamed(
+        &mut self,
+        settle: Settle,
+        bounds: PgBounds,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<Result<(), StoreError>, PgError> {
+        let answer = self
+            .settled(settle, Some(bounds), Work::Stream(statements, sink))
+            .await?;
+        Ok(answer.refused.map_or(Ok(()), Err))
+    }
+
+    pub(super) async fn stream_run(
+        &mut self,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<Result<(), StoreError>, PgError> {
+        let answer = self
+            .pipeline(&[], Work::Stream(statements, sink), &[])
+            .await?;
+        match answer.error {
+            Some(error) => Err(PgError::Database(error)),
+            None => Ok(answer.refused.map_or(Ok(()), Err)),
+        }
     }
 
     async fn settled(
         &mut self,
         settle: Settle,
         bounds: Option<PgBounds>,
-        statements: &[SqlStatement<'_>],
-    ) -> Result<Vec<Vec<SqlRow>>, PgError> {
+        work: Work<'_, '_>,
+    ) -> Result<Answer, PgError> {
         let settings = bounds.map(PgBounds::settings);
         let mut begin = vec![bare(BEGIN)];
         if matches!(settle, Settle::Ordered) {
@@ -278,7 +341,7 @@ impl PgConnection {
                 params: settings.iter().map(String::as_str).collect(),
             });
         }
-        let answer = self.pipeline(&begin, statements, &[COMMIT]).await?;
+        let answer = self.pipeline(&begin, work, &[COMMIT]).await?;
         if let Some(error) = answer.error {
             if answer.status != IDLE {
                 self.simple(ROLLBACK).await?;
@@ -291,14 +354,14 @@ impl PgConnection {
                 answer.status as char
             ))));
         }
-        Ok(answer.results)
+        Ok(answer)
     }
 
     pub async fn run(
         &mut self,
         statements: &[SqlStatement<'_>],
     ) -> Result<Vec<Vec<SqlRow>>, PgError> {
-        let answer = self.pipeline(&[], statements, &[]).await?;
+        let answer = self.pipeline(&[], Work::Collect(statements), &[]).await?;
         match answer.error {
             Some(error) => Err(PgError::Database(error)),
             None => Ok(answer.results),
@@ -308,60 +371,99 @@ impl PgConnection {
     async fn pipeline(
         &mut self,
         before: &[SqlStatement<'_>],
-        statements: &[SqlStatement<'_>],
+        work: Work<'_, '_>,
         after: &[&'static str],
     ) -> Result<Answer, PgError> {
         self.enter()?;
         self.out.clear();
         let mut parsed: Vec<StatementKey> = Vec::new();
         let mut parses: Vec<Option<usize>> = Vec::new();
-        let bare: &[&str] = &[];
-        let sent = before
-            .iter()
-            .map(|statement| (statement.sql, statement.params.as_slice()))
-            .chain(
-                statements
+        let (statements, rows) = match work {
+            Work::Collect(statements) => {
+                let sent = before
                     .iter()
-                    .map(|statement| (statement.sql, statement.params.as_slice())),
-            )
-            .chain(after.iter().map(|&sql| (sql, bare)));
-        let mut executes = 0;
-        for (sql, params) in sent {
-            if let Err(error) = self.prepare(sql, params.len(), &mut parsed, &mut parses) {
-                self.phase = Phase::Ready;
-                return Err(error);
+                    .chain(statements)
+                    .map(|statement| (statement.sql, Bound::Text(statement.params.as_slice())));
+                self.sent(sent, &mut parsed, &mut parses)?;
+                (statements.len(), Rows::Collect)
             }
-            if let Err(error) = wire::bind(&mut self.out, &self.name, params) {
-                self.phase = Phase::Ready;
-                return Err(error);
+            Work::Stream(statements, sink) => {
+                let sent = before
+                    .iter()
+                    .map(|statement| (statement.sql, Bound::Text(statement.params.as_slice())))
+                    .chain(statements.iter().map(|statement| {
+                        (statement.sql, Bound::Typed(statement.params.as_slice()))
+                    }));
+                self.sent(sent, &mut parsed, &mut parses)?;
+                let rows = Rows::Stream {
+                    sink,
+                    first: before.len(),
+                    statements: statements.len(),
+                };
+                (statements.len(), rows)
             }
-            wire::execute(&mut self.out);
-            executes += 1;
-        }
+        };
+        let bare: &[&str] = &[];
+        let sent = after.iter().map(|&sql| (sql, Bound::Text(bare)));
+        self.sent(sent, &mut parsed, &mut parses)?;
+        let executes = before.len() + statements + after.len();
         wire::sync(&mut self.out);
         self.flush().await?;
-        let mut answer = self.answer(&parsed, &parses).await?;
-        if answer.error.is_none() && answer.results.len() != executes {
+        let mut answer = self.answer(&parsed, &parses, rows).await?;
+        if answer.error.is_none() && answer.completed != executes {
             return Err(self.broken(PgError::Protocol(format!(
                 "{} results answered {executes} statements",
-                answer.results.len()
+                answer.completed
             ))));
         }
-        if answer.error.is_none() {
+        if answer.error.is_none() && !answer.results.is_empty() {
             answer.results.truncate(executes - after.len());
             answer.results.drain(..before.len());
         }
         Ok(answer)
     }
 
-    fn prepare(
+    fn sent<'p>(
         &mut self,
-        sql: &'static str,
-        parameters: usize,
+        statements: impl Iterator<Item = (&'static str, Bound<'p>)>,
         parsed: &mut Vec<StatementKey>,
         parses: &mut Vec<Option<usize>>,
     ) -> Result<(), PgError> {
-        let key = (sql, parameters);
+        for (sql, bound) in statements {
+            if let Err(error) = self.send(sql, bound, parsed, parses) {
+                self.phase = Phase::Ready;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self,
+        sql: &'static str,
+        bound: Bound<'_>,
+        parsed: &mut Vec<StatementKey>,
+        parses: &mut Vec<Option<usize>>,
+    ) -> Result<(), PgError> {
+        let signature = match bound {
+            Bound::Text(params) => Signature::Text(params.len()),
+            Bound::Typed(params) => Signature::Typed(params.iter().map(wire::oid).collect()),
+        };
+        self.prepare((sql, signature), parsed, parses)?;
+        match bound {
+            Bound::Text(params) => wire::bind(&mut self.out, &self.name, params)?,
+            Bound::Typed(params) => wire::bind_typed(&mut self.out, &self.name, params)?,
+        }
+        wire::execute(&mut self.out);
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        key: StatementKey,
+        parsed: &mut Vec<StatementKey>,
+        parses: &mut Vec<Option<usize>>,
+    ) -> Result<(), PgError> {
         self.name.clear();
         if let Some(&at) = self.statements.get(&key) {
             write!(self.name, "{STATEMENT_PREFIX}{at}").expect("writing to a String succeeds");
@@ -372,25 +474,42 @@ impl PgConnection {
             write!(self.name, "{STATEMENT_PREFIX}{at}").expect("writing to a String succeeds");
             return Ok(());
         }
-        if self.statements.len() + parsed.len() < STATEMENTS_CACHED_MAX {
+        let cached = self.statements.len() + parsed.len() < STATEMENTS_CACHED_MAX;
+        if cached {
             let at = self.statements.len() + parsed.len();
             write!(self.name, "{STATEMENT_PREFIX}{at}").expect("writing to a String succeeds");
+        }
+        match &key.1 {
+            Signature::Text(parameters) => wire::parse(
+                &mut self.out,
+                &self.name,
+                key.0,
+                std::iter::repeat_n(wire::TEXT_OID, *parameters),
+            )?,
+            Signature::Typed(types) => {
+                wire::parse(&mut self.out, &self.name, key.0, types.iter().copied())?;
+            }
+        }
+        if cached {
             parses.push(Some(parsed.len()));
             parsed.push(key);
         } else {
             parses.push(None);
         }
-        wire::parse(&mut self.out, &self.name, sql, parameters)
+        Ok(())
     }
 
     async fn answer(
         &mut self,
         parsed: &[StatementKey],
         parses: &[Option<usize>],
+        mut target: Rows<'_>,
     ) -> Result<Answer, PgError> {
         let mut answer = Answer {
             results: Vec::new(),
+            completed: 0,
             error: None,
+            refused: None,
             status: IDLE,
         };
         let mut rows = Vec::new();
@@ -405,16 +524,40 @@ impl PgConnection {
                         return Err(self.broken(unexpected(code, "after every parse completed")));
                     };
                     if let Some(at) = parse {
-                        let previous = self.statements.insert(parsed[at], first + at);
+                        let previous = self.statements.insert(parsed[at].clone(), first + at);
                         assert!(
                             previous.is_none(),
                             "a statement is prepared once per connection"
                         );
                     }
                 }
-                tag::DATA_ROW => rows.push(body.row().map_err(|error| self.broken(error))?),
+                tag::DATA_ROW => match &mut target {
+                    Rows::Collect => rows.push(body.row().map_err(|error| self.broken(error))?),
+                    Rows::Stream {
+                        sink,
+                        first,
+                        statements,
+                    } => {
+                        let columns = match body.columns() {
+                            Ok(columns) => columns,
+                            Err(error) => return Err(self.broken(error)),
+                        };
+                        let Some(at) = answer.completed.checked_sub(*first) else {
+                            continue;
+                        };
+                        if at < *statements
+                            && answer.refused.is_none()
+                            && let Err(error) = sink.row(at, &columns)
+                        {
+                            answer.refused = Some(error);
+                        }
+                    }
+                },
                 tag::COMMAND_COMPLETE | tag::EMPTY_QUERY => {
-                    answer.results.push(std::mem::take(&mut rows));
+                    answer.completed += 1;
+                    if matches!(target, Rows::Collect) {
+                        answer.results.push(std::mem::take(&mut rows));
+                    }
                 }
                 tag::ERROR => {
                     let error = body.error().map_err(|error| self.broken(error))?;
@@ -449,7 +592,7 @@ impl PgConnection {
             return Err(error);
         }
         self.flush().await?;
-        let answer = self.answer(&[], &[]).await?;
+        let answer = self.answer(&[], &[], Rows::Collect).await?;
         match answer.error {
             Some(error) => Err(PgError::Database(error)),
             None => Ok(answer.results),
@@ -508,6 +651,9 @@ impl PgConnection {
     async fn flush(&mut self) -> Result<(), PgError> {
         if let Err(error) = self.stream.write_all(&self.out).await {
             return Err(self.broken(error.into()));
+        }
+        if self.out.capacity() > wire::READ_BUFFER_BYTES {
+            self.out = Vec::with_capacity(wire::READ_BUFFER_BYTES);
         }
         Ok(())
     }

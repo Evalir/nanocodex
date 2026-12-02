@@ -111,27 +111,12 @@ pub(super) fn request_response<'a>(
         let (cleared, floors) = state
             .wire_cleared(messages, &suffix, request.effort_updates)
             .await?;
-        let (mut sent, kept) = images::evict_images(
-            request_images(&state.model, state.context_window_tokens),
-            cleared,
+        let render = state.render(
+            context
+                .wire_profile
+                .map_or_else(|| client.wire_profile(), crate::FrozenWireProfile::view),
         );
-        let kept = if kept.iter().any(Option::is_some) {
-            kept
-        } else {
-            floors
-        };
-        request
-            .cache_floors_editing(
-                state.wire_cache.layout(&sent),
-                &mut sent,
-                kept,
-                client.uses_subscription(),
-                |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
-            )
-            .map_err(provider_error)?;
-        request
-            .cache_prefix_with(state.wire_cache.layout(&sent), client.uses_subscription())
-            .map_err(provider_error)?;
+        let (mut sent, mut wire) = render.wire(&mut request, cleared, floors, true)?;
         telemetry::record_prompt(
             &nanocode_trace::Span::current(),
             &request,
@@ -142,9 +127,6 @@ pub(super) fn request_response<'a>(
         if cancel.is_cancelled() && context.effect.is_none() {
             return Err(NanocodeError::TurnCancelled.into());
         }
-        let mut wire = client
-            .prepare_cached_wire(&request, &sent, true, Some(&state.wire_cache))
-            .map_err(provider_error)?;
         let needs_upgrade = state.code_only && !durable::is_code_only_catalog(&request.tools);
 
         let mut journal = context.journal;
@@ -237,28 +219,7 @@ pub(super) fn request_response<'a>(
             let (cleared, floors) = state
                 .wire_cleared(messages, &suffix, request.effort_updates)
                 .await?;
-            let kept;
-            (sent, kept) = images::evict_images(
-                request_images(&state.model, state.context_window_tokens),
-                cleared,
-            );
-            let kept = if kept.iter().any(Option::is_some) {
-                kept
-            } else {
-                floors
-            };
-            request
-                .cache_floors_editing(
-                    state.wire_cache.layout(&sent),
-                    &mut sent,
-                    kept,
-                    client.uses_subscription(),
-                    |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
-                )
-                .map_err(provider_error)?;
-            wire = client
-                .prepare_cached_wire(&request, &sent, true, Some(&state.wire_cache))
-                .map_err(provider_error)?;
+            (sent, wire) = render.wire(&mut request, cleared, floors, false)?;
 
             recovery = Some(ServerRecovery {
                 retirement_notice: Some(upgrade.notice.clone()),
@@ -294,9 +255,7 @@ pub(super) fn request_response<'a>(
 
         let inlined = images::inline_images(&state.images, &sent).await?;
         if let Some(inlined) = &inlined {
-            wire = client
-                .prepare_cached_wire(&request, inlined, true, Some(&state.wire_cache))
-                .map_err(provider_error)?;
+            wire = render.body(&request, inlined)?;
         }
         if crate::sim::request_bodies_verified() {
             let assembled = client
@@ -704,7 +663,9 @@ pub(super) fn request_response<'a>(
                         .for_session(&state.session_id)
                         .clear_root_region();
                     let mut record = None;
-                    if let Some(effect) = active_effect {
+                    if let Some(effect) = active_effect
+                        && !effect.hold(&response)
+                    {
                         let (completion, owner) =
                             effect.model_completion(&mut response, state.pages_messages())?;
                         record = owner;
@@ -896,4 +857,142 @@ pub(super) fn request_response<'a>(
             }
         }
     })
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingRetention {
+    #[default]
+    Session,
+    Turn,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RenderPolicy {
+    pub(super) model: String,
+    pub(super) context_window_tokens: u64,
+    pub(super) clears: bool,
+    pub(super) clearing: Option<(usize, u64)>,
+    pub(super) clearing_cache_floors: bool,
+    pub(super) omit_custom_model_thinking: bool,
+    pub(super) thinking: ThinkingRetention,
+}
+
+impl RenderPolicy {
+    pub(super) fn cleared(
+        &self,
+        mut messages: Vec<HistoryMessage>,
+    ) -> (Vec<HistoryMessage>, [Option<usize>; 2]) {
+        if self.thinking == ThinkingRetention::Turn {
+            history::strip_closed_thinking(&mut messages);
+        }
+        let mut floors = [None; 2];
+        if self.clears {
+            let boundaries = clearing::clear_tool_results(&mut messages, self.clearing);
+            if self.clearing_cache_floors {
+                floors = boundaries;
+            }
+        }
+        if self.omit_custom_model_thinking
+            && self
+                .model
+                .parse::<nanocode_agent_core::ClaudeModel>()
+                .is_err()
+        {
+            history::strip_thinking(&mut messages);
+        }
+        (messages, floors)
+    }
+
+    pub(super) fn render<'a>(
+        &self,
+        cache: &'a crate::WireCache,
+        profile: crate::WireProfile<'a>,
+    ) -> Render<'a> {
+        Render {
+            images: request_images(&self.model, self.context_window_tokens),
+            cache,
+            profile,
+        }
+    }
+}
+
+pub(crate) fn rendered_body(
+    policy: &RenderPolicy,
+    profile: &crate::FrozenWireProfile,
+    mut request: MessagesRequest,
+    messages: Vec<Message>,
+) -> Result<String> {
+    let messages = messages
+        .into_iter()
+        .map(HistoryMessage::from)
+        .collect::<Vec<_>>();
+    let (cleared, floors) = policy.cleared(wire_messages(&messages, &[], request.effort_updates));
+    let cache = crate::WireCache::default();
+    let (_, wire) =
+        policy
+            .render(&cache, profile.view())
+            .wire(&mut request, cleared, floors, true)?;
+    Ok(wire.body().to_owned())
+}
+
+pub(super) struct Render<'a> {
+    images: ImageWindow,
+    cache: &'a crate::WireCache,
+    profile: crate::WireProfile<'a>,
+}
+
+impl State {
+    pub(super) fn render<'a>(&'a self, profile: crate::WireProfile<'a>) -> Render<'a> {
+        Render {
+            images: request_images(&self.model, self.context_window_tokens),
+            cache: &self.wire_cache,
+            profile,
+        }
+    }
+}
+
+impl Render<'_> {
+    pub(super) fn wire(
+        &self,
+        request: &mut MessagesRequest,
+        cleared: Vec<HistoryMessage>,
+        floors: [Option<usize>; 2],
+        prefix: bool,
+    ) -> Result<(Vec<HistoryMessage>, crate::PreparedWire)> {
+        let subscription = self.profile.uses_subscription();
+        let (mut sent, kept) = images::evict_images(self.images, cleared);
+        let kept = if kept.iter().any(Option::is_some) {
+            kept
+        } else {
+            floors
+        };
+        request
+            .cache_floors_editing(
+                self.cache.layout(&sent),
+                &mut sent,
+                kept,
+                subscription,
+                |message: &mut HistoryMessage, edit| edit(&mut message.make_mut()),
+            )
+            .map_err(provider_error)?;
+        if prefix {
+            request
+                .cache_prefix_with(self.cache.layout(&sent), subscription)
+                .map_err(provider_error)?;
+        }
+        let wire = self.body(request, &sent)?;
+        Ok((sent, wire))
+    }
+
+    pub(super) fn body(
+        &self,
+        request: &MessagesRequest,
+        sent: &[HistoryMessage],
+    ) -> Result<crate::PreparedWire> {
+        self.profile
+            .prepare_cached_wire(request, sent, true, Some(self.cache))
+            .map_err(provider_error)
+    }
 }

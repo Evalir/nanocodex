@@ -181,6 +181,14 @@ pub(super) fn prepare<'a>(
                 .map_err(|error| format!("--max-output-tokens: {error}"))?,
             compact_instructions: args.compact_instructions,
             codex_direct: args.codex_orchestration == Some(cli::CodexOrchestrationArg::Direct),
+            direct_tools: args
+                .direct_tools
+                .iter()
+                .flat_map(|names| names.split(','))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
             codesign: !args.no_codesign,
             no_reasoning_replay: args.no_reasoning_replay,
             tool_output_token_limit: args

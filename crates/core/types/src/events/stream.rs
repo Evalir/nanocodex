@@ -13,12 +13,11 @@ use nanocode_sync::mpsc;
 use nanocode_sync::{Inbox, Slot, Swap};
 use nanocode_types_core::responses::MessagePhase;
 use serde::Serialize;
-use serde_json::value::{RawValue, to_raw_value};
 
-use nanocode_types_core::events::TextDeltaRef;
 pub use nanocode_types_core::events::{
     AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind, EventError,
 };
+use nanocode_types_core::events::{EventPayload, TextDeltaRef};
 static PROCESS_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[doc(hidden)]
@@ -312,12 +311,12 @@ enum Op {
     Flush,
     Next {
         kind: AgentEventKind,
-        payload: Arc<RawValue>,
+        payload: EventPayload,
     },
     Exact(TimedAgentEvent),
     Sink {
         kind: AgentEventKind,
-        payload: Arc<RawValue>,
+        payload: EventPayload,
         source_received_ns: Option<u64>,
     },
 }
@@ -833,7 +832,7 @@ fn encode_payload<P: Serialize>(
     kind: AgentEventKind,
     turn_id: Option<&str>,
     payload: &P,
-) -> Result<Arc<RawValue>, EventError> {
+) -> Result<EventPayload, EventError> {
     let encoded = if let Some(turn_id) = turn_id.filter(|_| kind != AgentEventKind::InputAccepted) {
         #[derive(Serialize)]
         struct TurnPayload<'a, P> {
@@ -841,11 +840,11 @@ fn encode_payload<P: Serialize>(
             payload: &'a P,
             turn_id: &'a str,
         }
-        to_raw_value(&TurnPayload { payload, turn_id })
+        EventPayload::encode(&TurnPayload { payload, turn_id })
     } else {
-        to_raw_value(payload)
+        EventPayload::encode(payload)
     };
-    encoded.map(Arc::from).map_err(EventError::Encode)
+    encoded.map_err(EventError::Encode)
 }
 
 fn back_off(spins: &mut usize) {
@@ -966,7 +965,7 @@ impl AgentEventPublisher {
     pub fn publish_next(
         &self,
         kind: AgentEventKind,
-        payload: Arc<RawValue>,
+        payload: EventPayload,
     ) -> Result<u64, EventError> {
         self.channel.sequence(Op::Next { kind, payload })
     }

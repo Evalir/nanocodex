@@ -1201,9 +1201,7 @@ impl ModelRun {
     }
 
     fn interrupted_tool_call(kind: CodeCallKind, call_id: &str, name: &str) -> CompletedToolCall {
-        let output = ToolOutputBody::Text(
-            "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.".into(),
-        );
+        let output = ToolOutputBody::Text(crate::model::UNKNOWN_OUTCOME.into());
         let response_item = match kind {
             CodeCallKind::Custom => custom_tool_output(call_id.to_owned(), output.clone()),
             CodeCallKind::Function => function_tool_output(call_id.to_owned(), output.clone()),

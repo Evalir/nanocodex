@@ -13,14 +13,19 @@ pub(super) fn spawn(
         let state = state?;
         let native_model = state.model();
         let host_context = host_context.or_else(|| state.host_context.clone());
-        let mut recipe = recipe;
         let lineage =
             Lineage::child_of(&state.lineage, state.session_id.as_str(), Origin::Subagent);
         let child_id = options
             .session_id
             .clone()
             .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
-        state.durable_child(&mut recipe, &child_id, &lineage, "spawn", journal_backed)?;
+        let mut recipe = match state.facts_child(recipe, &child_id).await? {
+            Ok(recipe) => recipe,
+            Err(mut recipe) => {
+                state.durable_child(&mut recipe, &child_id, &lineage, "spawn", journal_backed)?;
+                recipe
+            }
+        };
         recipe.session_id = Some(child_id);
         recipe.lineage = Some(lineage);
 

@@ -230,26 +230,32 @@ use nanocode_tui::fuzzy::{self, Field};
 use crate::app::App;
 
 static RUNNER: Command = Command::new("/hands")
-    .about("Manage hand connections and listeners")
+    .about("Manage hand connections and listeners. Without a subcommand, list them")
     .without_help_subcommand()
     .subcommands(&[
-        Command::new("list").aliases(&[Alias::hidden("status")]),
-        Command::new("connect").groups(&[Group::named(
-            "Connect",
-            &[
-                Argument::positional("url", "URL", Parser::Text).required(),
-                Argument::value("token", "TOKEN", Parser::Text).long("token"),
-                Argument::value("name", "NAME", Parser::Text).long("name"),
-                Argument::flag("replace").long("replace"),
-            ],
-        )]),
-        Command::new("listen").groups(&[Group::named(
-            "Listen",
-            &[
-                Argument::positional("address", "ADDRESS", Parser::SocketAddress).required(),
-                Argument::value("token", "TOKEN", Parser::Text).long("token"),
-            ],
-        )]),
+        Command::new("list")
+            .about("Show hand names, connection status and listeners")
+            .aliases(&[Alias::hidden("status")]),
+        Command::new("connect")
+            .about("Dial a hand started with 'nanocode hand --listen ADDR'")
+            .groups(&[Group::named(
+                "Connect",
+                &[
+                    Argument::positional("url", "URL", Parser::Text).required(),
+                    Argument::value("token", "TOKEN", Parser::Text).long("token"),
+                    Argument::value("name", "NAME", Parser::Text).long("name"),
+                    Argument::flag("replace").long("replace"),
+                ],
+            )]),
+        Command::new("listen")
+            .about("Open a loopback listener and print the URL and pairing instructions")
+            .groups(&[Group::named(
+                "Listen",
+                &[
+                    Argument::positional("address", "ADDRESS", Parser::SocketAddress).required(),
+                    Argument::value("token", "TOKEN", Parser::Text).long("token"),
+                ],
+            )]),
         Command::new("select")
             .about(
                 "Run this session's exec cells on hand NAME, or on this machine without a name; scripts reach other hands with a hand argument on each tool call",
@@ -258,11 +264,13 @@ static RUNNER: Command = Command::new("/hands")
                 "Select",
                 &[Argument::positional("name", "NAME", Parser::Text)],
             )]),
-        Command::new("disconnect").groups(&[Group::named(
-            "Disconnect",
-            &[Argument::positional("name", "NAME", Parser::Text).required()],
-        )]),
-        Command::new("stop-listening"),
+        Command::new("disconnect")
+            .about("Disconnect a hand by name")
+            .groups(&[Group::named(
+                "Disconnect",
+                &[Argument::positional("name", "NAME", Parser::Text).required()],
+            )]),
+        Command::new("stop-listening").about("Stop all listeners"),
     ]);
 
 pub struct RunnerCommand {

@@ -43,6 +43,14 @@ pub(super) fn deliver_message<'a>(
                 Ok((prepared, delivery))
             })
             .await??;
+        if let Some(call) = call_id {
+            reg.facts_sent(
+                &prepared.root_session_id,
+                prepared.message.id,
+                session_id,
+                call,
+            );
+        }
         drop(target);
         let registry = Arc::clone(reg);
         let settled = platform::spawn(

@@ -89,6 +89,11 @@ impl<H: Sql + ?Sized> SqlCheckpoints<H> {
         Self { host }
     }
 
+    pub const SCHEMA: nanocode_durability_core::Schema = nanocode_durability_core::Schema {
+        component: COMPONENT,
+        migrations: &MIGRATIONS,
+    };
+
     pub async fn migrate(host: &H) -> Result<Migrated, StoreError> {
         Migrated::migrate(host, COMPONENT, &MIGRATIONS).await
     }

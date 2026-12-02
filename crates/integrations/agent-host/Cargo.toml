@@ -23,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+nanocode-computer = { workspace = true, optional = true }
 nanocode-computer-repl = { workspace = true, optional = true }
 nanocode-home.workspace = true
 nanocode-platform.workspace = true
@@ -32,9 +33,10 @@ nanocode-process.workspace = true
 nanocode-executor.workspace = true
 
 [features]
-# Computer use (trycua cua-driver and the browser extension). Off, the host
-# offers no computer tools and reports why.
-cua = ["dep:nanocode-computer-repl"]
+# Computer use (trycua cua-driver, an MCP server that speaks the computer
+# actions, and the browser extension). Off, the host offers no computer tools
+# and reports why.
+cua = ["dep:nanocode-computer", "dep:nanocode-computer-repl"]
 
 [lints]
 workspace = true

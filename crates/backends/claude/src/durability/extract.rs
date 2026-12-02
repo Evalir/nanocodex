@@ -1,0 +1,160 @@
+use std::collections::BTreeMap;
+
+use nanocode_gatelog::{Block, Status};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Messages, Summarized};
+use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
+
+use crate::ToolResultContent;
+
+const SESSION: [&str; 2] = ["template", "rendering"];
+const COMPACTION: [&str; 2] = ["compacting", "compacted"];
+const NUMBERED: char = '\t';
+const LINE: char = '\n';
+
+pub struct ClaudeExtract {
+    messages: Messages,
+}
+
+impl ClaudeExtract {
+    #[must_use]
+    pub const fn new(tools: Vec<String>) -> Self {
+        Self {
+            messages: Messages::new(tools),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Tagged {
+    Unit(String),
+    Variant(BTreeMap<String, IgnoredAny>),
+}
+
+fn written(output: ToolOutput) -> Result<Box<RawValue>, String> {
+    let reply = crate::claude_tools::tool_reply(output)?;
+    let wire = super::tool_output(&reply.content, reply.is_error, reply.metadata.as_ref())
+        .map_err(|error| error.to_string())?;
+    serde_json::value::to_raw_value(&wire).map_err(|error| error.to_string())
+}
+
+fn numbered(file: &str) -> String {
+    file.split(LINE)
+        .enumerate()
+        .map(|(index, line)| format!("{}{NUMBERED}{line}", index + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn unnumbered(text: &str) -> Option<String> {
+    let lines = text
+        .split(LINE)
+        .enumerate()
+        .map(|(index, line)| {
+            let (number, line) = line.split_once(NUMBERED)?;
+            (number.parse::<usize>().ok()? == index + 1).then_some(line)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(lines.join("\n"))
+}
+
+fn viewed(status: Status, file: &str) -> Result<Box<RawValue>, String> {
+    let wire = super::tool_output(
+        &ToolResultContent::Text(numbered(file)),
+        status == Status::Error,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    serde_json::value::to_raw_value(&wire).map_err(|error| error.to_string())
+}
+
+impl Extract for ClaudeExtract {
+    fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
+        self.messages.blocks(response)
+    }
+
+    fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String> {
+        self.messages.response(blocks)
+    }
+
+    fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended> {
+        self.messages.intended(blocks, block)
+    }
+
+    fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
+        let wire: ToolOutputWire =
+            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
+        let status = if wire.success {
+            Status::Ok
+        } else {
+            Status::Error
+        };
+        Ok((status, output.get().as_bytes().to_vec()))
+    }
+
+    fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
+        let wire: ToolOutputWire = serde_json::from_str(output.get()).ok()?;
+        let status = if wire.success {
+            Status::Ok
+        } else {
+            Status::Error
+        };
+        let reply = crate::claude_tools::tool_reply(ToolOutput::from_wire(wire).ok()?).ok()?;
+        let ToolResultContent::Text(text) = &reply.content else {
+            return None;
+        };
+        let file = unnumbered(text)?;
+        let rebuilt = viewed(status, &file).ok()?;
+        (rebuilt.get() == output.get()).then(|| (status, file.into_bytes()))
+    }
+
+    fn contained(&self, status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
+        let file = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        viewed(status, file)
+    }
+
+    fn recovered(&self, output: &ToolOutput) -> Option<Box<RawValue>> {
+        let structured = serde_json::value::to_raw_value(&output.structured_result()).ok()?;
+        let owned = ToolOutput::from_wire(ToolOutputWire {
+            output: output.output.clone(),
+            success: output.success,
+            structured_result: Some(structured),
+            metadata: output.metadata.clone(),
+            process_trace: output.process_trace().copied().map(Into::into),
+        })
+        .ok()?;
+        written(owned).ok()
+    }
+
+    fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
+        written(ToolOutput::error(text))
+    }
+
+    fn decided(&self, decision: &RawValue) -> Decided {
+        let tag = match serde_json::from_str::<Tagged>(decision.get()) {
+            Ok(Tagged::Unit(tag)) => tag,
+            Ok(Tagged::Variant(variant)) if variant.len() == 1 => {
+                variant.into_keys().next().unwrap_or_default()
+            }
+            Ok(Tagged::Variant(_)) | Err(_) => return Decided::Template,
+        };
+        if SESSION.contains(&tag.as_str()) {
+            Decided::Template
+        } else if COMPACTION.contains(&tag.as_str()) {
+            Decided::Compaction
+        } else {
+            Decided::Turn
+        }
+    }
+
+    fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
+        self.messages.compaction(decision, response)
+    }
+
+    fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
+        self.messages.summary(bytes)
+    }
+}

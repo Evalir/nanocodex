@@ -23,6 +23,8 @@ nanocode-tool-contracts.workspace = true
 nanocode-scope.workspace = true
 nanocode-turnlog.workspace = true
 nanocode-sync.workspace = true
+nanocode-gatelog.workspace = true
+nanocode-gates.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

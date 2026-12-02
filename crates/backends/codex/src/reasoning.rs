@@ -2,7 +2,7 @@ use crate::client::Thinking;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct ReasoningState {
+pub struct ReasoningState {
     pin: ReasoningPin,
     latest_override: Option<AuthoredOverride>,
 }

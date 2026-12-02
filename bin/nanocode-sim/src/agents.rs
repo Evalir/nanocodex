@@ -10,6 +10,9 @@ use nanocode_code_mode::{
 };
 use nanocode_dispatch::{Budgets, IntentState, Policy, Role};
 use nanocode_dispatcher::{BRIEF, Dispatcher, Pool};
+use nanocode_durability_core::{
+    OwnedState, OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
+};
 use nanocode_subagents::{
     AgentId, AgentStatus, AgentTask, Coordination, DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL,
     DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView, MessagePriority, MessagePurpose, Registry,
@@ -38,6 +41,9 @@ pub const CANCEL_PPM: u64 = 250_000;
 pub const POOLED_MAX: u64 = 4;
 pub const RUNTIME_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const ROOT_SESSION: &str = "root";
+const FACTS_SESSION: &str = "facts-root";
+const FACTS_CHILDREN: u64 = 2;
+const FACTS_SEEN_TURNS: u64 = 1;
 const POOL_SCOPE: &str = "pool";
 const POOL_OWNER: &str = "agent:sim";
 const POOL_POSTER: &str = "agent:sim+poster";
@@ -76,10 +82,11 @@ pub enum AgentsMutation {
     RestoreFailureCached,
     CapacityUntyped,
     KeptRedelivered,
+    FactsJournaled,
 }
 
 impl AgentsMutation {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::None,
         Self::CancelIgnored,
         Self::ShutdownHangs,
@@ -102,6 +109,7 @@ impl AgentsMutation {
         Self::RestoreFailureCached,
         Self::CapacityUntyped,
         Self::KeptRedelivered,
+        Self::FactsJournaled,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -134,6 +142,7 @@ impl AgentsMutation {
             Self::RestoreFailureCached => "restore_failure_cached",
             Self::CapacityUntyped => "capacity_untyped",
             Self::KeptRedelivered => "kept_redelivered",
+            Self::FactsJournaled => "facts_journaled",
         }
     }
 
@@ -1006,7 +1015,9 @@ async fn waits_once(ledger: &Arc<Ledger>, scenario: WaitCarrier) -> Result<(), S
             publisher
                 .publish_next(
                     kind,
-                    Arc::from(serde_json::value::to_raw_value(&event).map_err(shown)?),
+                    serde_json::value::to_raw_value(&event)
+                        .map_err(shown)?
+                        .into(),
                 )
                 .map_err(shown)?;
         }
@@ -1103,9 +1114,12 @@ impl CodeModeToolset for WaitTools {
     }
 }
 
-fn raw_run(turn: &str, status: Option<&str>) -> Result<Arc<serde_json::value::RawValue>, String> {
+fn raw_run(
+    turn: &str,
+    status: Option<&str>,
+) -> Result<nanocode_agent_core::events::EventPayload, String> {
     serde_json::value::to_raw_value(&serde_json::json!({"turn_id": turn, "status": status}))
-        .map(Arc::from)
+        .map(Into::into)
         .map_err(shown)
 }
 
@@ -1300,9 +1314,12 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
         simulated_model(),
         Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
     );
-    let tools =
-        nanocode_subagents::install_tools(WaitTools::default(), root.clone(), Arc::clone(&registry))
-            .map_err(shown)?;
+    let tools = nanocode_subagents::install_tools(
+        WaitTools::default(),
+        root.clone(),
+        Arc::clone(&registry),
+    )
+    .map_err(shown)?;
     let child = format!("child-{}", ledger.counts().spawned);
     let [id] = nanocode_subagents::start_agents(&root, &registry, KEPT_SESSION, tasks(1))
         .await
@@ -1689,6 +1706,135 @@ async fn stopped_aside(ledger: &Arc<Ledger>) -> Result<(), String> {
     Ok(())
 }
 
+struct Watched {
+    inner: nanocode_gates::GateStateStore,
+    writes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Watched {
+    fn wrote(&self) {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl StateStore for Watched {
+    fn facts(&self) -> Option<Arc<dyn nanocode_durability_core::FactLogs>> {
+        self.inner.facts()
+    }
+
+    fn facts_only(&self) -> bool {
+        self.inner.facts_only()
+    }
+
+    fn read_record<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        self.inner.read_record(state_id, key)
+    }
+
+    fn peek<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        self.inner.peek(state_id)
+    }
+
+    fn acquire<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner_id: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.wrote();
+        self.inner.acquire(state_id, owner_id)
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.wrote();
+        self.inner
+            .replace(state_id, owner, expected_revision, payload, records)
+    }
+
+    fn put_records<'a>(
+        &'a mut self,
+        state_id: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.wrote();
+        self.inner.put_records(state_id, records)
+    }
+}
+
+struct Untooled;
+
+impl nanocode_gates::Tools for Untooled {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::None
+    }
+}
+
+fn facts_store(writes: &Arc<std::sync::atomic::AtomicU64>) -> Watched {
+    let facts = nanocode_gates::GateFacts::new(nanocode_gates::GateConfig {
+        store: Arc::new(nanocode_gatelog::MemoryGates::new()),
+        policy: nanocode_gates::Policy {
+            codec: nanocode_gatelog::Codec::Plain,
+            at_risk: nanocode_gatelog::AtRisk { max: None },
+            seen: nanocode_gates::Window::Turns(FACTS_SEEN_TURNS),
+            thinking: nanocode_gatelog::ThinkingRetention::Session,
+        },
+        extract: Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+        tools: Arc::new(Untooled),
+        workspace: None,
+    });
+    Watched {
+        inner: nanocode_gates::GateStateStore::new(Arc::new(facts)),
+        writes: Arc::clone(writes),
+    }
+}
+
+async fn facts_unjournaled(ledger: &Arc<Ledger>) -> Result<(), String> {
+    let writes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let session = nanocode_durability::DurableSession::open(facts_store(&writes), FACTS_SESSION)
+        .await
+        .map_err(|error| format!("opening a facts-only root session failed: {error}"))?;
+    let opened = writes.load(std::sync::atomic::Ordering::Acquire);
+    let (registry, control, updates) = nanocode_subagents::channel(DEFAULT_MAX_SUBAGENTS);
+    let root = AgentHandle::new(
+        FACTS_SESSION,
+        simulated_model(),
+        Arc::new(ScriptedFactory::new(Arc::clone(ledger))),
+    )
+    .with_child_journal(Some(session.child_journal()));
+    nanocode_subagents::start_agents(&root, &registry, FACTS_SESSION, tasks(FACTS_CHILDREN))
+        .await
+        .map_err(|error| format!("start_agents for a facts-only root failed: {error}"))?;
+    control
+        .persist(FACTS_SESSION)
+        .await
+        .map_err(|error| format!("persisting a facts-only root's task tree failed: {error}"))?;
+    control
+        .close_all(FACTS_SESSION)
+        .await
+        .map_err(|error| format!("close_all for a facts-only root failed: {error}"))?;
+    let wrote = writes.load(std::sync::atomic::Ordering::Acquire) - opened;
+    if wrote > 0 {
+        return Err(format!(
+            "a facts-only root's task tree made {wrote} state store writes; its sessions' facts are its only record"
+        ));
+    }
+    drop((registry, updates, root, session));
+    Ok(())
+}
+
 async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Result<u64, String> {
     let run = build(ledger, shape);
     nanocode_subagents::start_agents(
@@ -1740,6 +1886,8 @@ async fn drive(shape: &Shape, ledger: &Arc<Ledger>, clock: &Arc<Clock>) -> Resul
     ledger.trace("capacity queued");
     stopped_aside(ledger).await?;
     ledger.trace("stopped aside");
+    facts_unjournaled(ledger).await?;
+    ledger.trace("facts unjournaled");
     Ok(took_ms)
 }
 
@@ -1796,6 +1944,9 @@ pub fn simulate(seed: u64, mutation: AgentsMutation) -> AgentOutcome {
     }
     if mutation == AgentsMutation::KeptRedelivered {
         nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::KeptRedelivered);
+    }
+    if mutation == AgentsMutation::FactsJournaled {
+        nanocode_subagents::sim::mutate(nanocode_subagents::sim::Mutation::FactsJournaled);
     }
     let shape = Shape::of(seed, mutation);
     let clock = Clock::new();

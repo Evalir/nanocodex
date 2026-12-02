@@ -4,7 +4,8 @@ use crate::format::{
 };
 use crate::schedule::Cron;
 use nanocode_process_contracts::{
-    ExecCommand, ExecCommandResult, FileHost, OutputUnit, ShellExecutor, WriteStdin,
+    ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellExecutor,
+    WriteStdin,
 };
 use nanocode_sync::{Atom, Notify};
 use serde_json::{Value, json};
@@ -405,19 +406,22 @@ impl Engine {
 
     pub async fn call(&self, conversation: &str, name: &str, args: &Value) -> Outcome {
         let session = self.session(conversation);
-        self.outcome(&session, name, args, next_step()).await
+        self.outcome(&session, None, name, args, next_step()).await
     }
 
     pub async fn run(
         &self,
-        conversation: &str,
+        environment: &SessionEnvironment,
         name: &str,
         args: &Value,
     ) -> Result<String, String> {
-        let session = self.session(conversation);
+        let session = self.session(environment.session_id());
         let step = next_step();
         let created = now();
-        match self.outcome(&session, name, args, step).await {
+        match self
+            .outcome(&session, Some(environment), name, args, step)
+            .await
+        {
             Outcome::Output(body) => {
                 let full = with_header(created, now(), &body);
                 Ok(self.finish_output(&session, name, step, full).await)
@@ -447,6 +451,7 @@ impl Engine {
     async fn outcome(
         &self,
         session: &Arc<Session>,
+        environment: Option<&SessionEnvironment>,
         name: &str,
         args: &Value,
         step: u128,
@@ -483,7 +488,7 @@ impl Engine {
             )
             .await
             .map(Outcome::Output),
-            "run_command" => self.run_command(session, args, step).await,
+            "run_command" => self.run_command(session, environment, args, step).await,
             "manage_task" => Self::manage_task(session, args),
             "schedule" => self.schedule(session, args, step).await,
             "search_web" => self.search_web(args).await,
@@ -513,6 +518,7 @@ impl Engine {
     async fn run_command(
         &self,
         session: &Arc<Session>,
+        environment: Option<&SessionEnvironment>,
         args: &Value,
         step: u128,
     ) -> Result<Outcome, String> {
@@ -527,6 +533,7 @@ impl Engine {
         let daemon = flag(args, "IsDaemon");
         let workspace = self.inner.workspace.clone();
         let started = nanocode_platform::now();
+        let task = format!("{}/task-{step}", session.conversation);
         let request = ExecCommand::new(
             command.clone(),
             Some(workspace.to_string_lossy().into_owned()),
@@ -537,7 +544,14 @@ impl Engine {
             Some(UNLIMITED),
         )
         .with_output_unit(OutputUnit::Chars)
-        .from_caller(session.owner.clone());
+        .from_caller(session.owner.clone())
+        .with_task(task.clone());
+        let request = match environment {
+            Some(environment) if !crate::sim::mutated(crate::sim::Mutation::EnvironmentDropped) => {
+                request.with_session(environment.clone())
+            }
+            _ => request,
+        };
         let mut result = self.inner.shell.execute(request, &workspace).await;
         let owned = result.session_id.filter(|_| result.exit_code.is_none());
         if let Some(shell_session) = owned
@@ -592,7 +606,7 @@ impl Engine {
                 .unwrap_or_else(|| "command failed to start".to_owned())),
             (None, Some(shell_session)) => {
                 let shell_session = i32::try_from(shell_session).unwrap_or_default();
-                let id = format!("{}/task-{step}", session.conversation);
+                let id = task;
                 let log = session.task_log(step);
                 let _ = self.inner.files.write(&log, &output).await;
                 let mut preview = Preview::default();

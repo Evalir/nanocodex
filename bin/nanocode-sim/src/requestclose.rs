@@ -59,14 +59,16 @@ pub enum RequestCloseMutation {
     OwnedCancelCloses,
     CancelHoldKept,
     LatePassReplacesAnswer,
+    HoldSubscribesFirst,
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
+        Self::HoldSubscribesFirst,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -76,6 +78,7 @@ impl RequestCloseMutation {
             Self::OwnedCancelCloses => "owned_cancel_closes",
             Self::CancelHoldKept => SubagentMutation::CancelHoldKept.name(),
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
+            Self::HoldSubscribesFirst => "hold_subscribes_first",
         }
     }
 
@@ -90,7 +93,14 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
-            Self::None | Self::CancelHoldKept => inbox_sim::Mutation::None,
+            Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst => {
+                inbox_sim::Mutation::None
+            }
+        });
+        nanocode::claude::sim::mutate(if self == Self::HoldSubscribesFirst {
+            nanocode::claude::sim::Mutation::HoldSubscribesFirst
+        } else {
+            nanocode::claude::sim::Mutation::None
         });
         nanocode_subagents::sim::mutate(if self == Self::CancelHoldKept {
             SubagentMutation::CancelHoldKept

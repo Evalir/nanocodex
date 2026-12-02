@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 pub use nanocode_code_mode::remote::{Carried, RemoteBarrier};
-use nanocode_tools::{ToolContext, ToolInput, ToolOutput};
+use nanocode_tools::{EffectKey, ToolContext, ToolInput, ToolOutput};
 pub use nanocode_turnlog::EffectClass;
 
 use crate::embedded::HostFuture;
@@ -15,10 +15,39 @@ pub struct EffectCall<'a> {
     pub turn_id: Option<&'a str>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordClass {
+    Reproducible,
+    #[default]
+    Recorded,
+}
+
+pub enum Recovered {
+    Output(ToolOutput),
+    NotDispatched,
+    Unknown,
+}
+
 pub trait EffectGate: Send + Sync + 'static {
     fn effect(&self, tool: &str) -> EffectClass;
 
+    fn record(&self, _tool: &str) -> RecordClass {
+        RecordClass::Recorded
+    }
+
     fn before<'a>(&'a self, call: EffectCall<'a>) -> HostFuture<'a, Result<(), String>>;
+
+    fn key(&self, _call_id: &str) -> Option<EffectKey> {
+        None
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _tool: &'a str,
+        _key: &'a EffectKey,
+    ) -> HostFuture<'a, Result<Recovered, String>> {
+        Box::pin(async { Ok(Recovered::Unknown) })
+    }
 
     fn after<'a>(&'a self, call_id: &'a str, output: &'a ToolOutput) -> HostFuture<'a, ()>;
 
@@ -70,6 +99,7 @@ where
             "tool `{tool}` was not run because its call could not be recorded durably: {error}"
         )));
     }
+    let context = context.with_effect_key(gate.key(context.call_id()));
     let output = run(input, context).await?;
     gate.after(context.call_id(), &output).await;
     Ok(output)

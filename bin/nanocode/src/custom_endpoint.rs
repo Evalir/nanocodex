@@ -248,9 +248,12 @@ pub(crate) fn saved(path: &std::path::Path) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let mut key = String::new();
-    nanocode_home::private::open(path)
-        .map_err(|error| error.to_string())?
-        .read_to_string(&mut key)
+    #[cfg(unix)]
+    let mut file = nanocode_home::private::open(path).map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    file.read_to_string(&mut key)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let key = key.trim();
     if key.is_empty() {
@@ -274,7 +277,11 @@ pub(crate) fn remember(path: &std::path::Path, key: &str) -> Result<(), String> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    nanocode_home::private::replace(path, key.as_bytes()).map_err(|error| error.to_string())
+    #[cfg(unix)]
+    return nanocode_home::private::replace(path, key.as_bytes())
+        .map_err(|error| error.to_string());
+    #[cfg(not(unix))]
+    std::fs::write(path, key).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 fn list(url: &str, key: Option<&(String, String)>) -> Result<crate::host::Listed, String> {

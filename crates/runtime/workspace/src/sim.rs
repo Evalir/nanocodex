@@ -10,6 +10,7 @@ pub enum Mutation {
     WriteSkipsParents,
     HasNothing,
     HasEverything,
+    ShellEnvironmentDropped,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

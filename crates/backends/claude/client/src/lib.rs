@@ -2124,6 +2124,123 @@ pub struct FrozenWireProfile {
     cache_tail: bool,
 }
 
+impl std::fmt::Debug for FrozenWireProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FrozenWireProfile")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FrozenWireProfile {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn view(&self) -> WireProfile<'_> {
+        WireProfile {
+            subscription: self.enabled,
+            identity: &self.identity,
+            session: &self.session,
+            cache_tail: self.cache_tail,
+        }
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct WireProfile<'a> {
+    subscription: bool,
+    identity: &'a SubscriptionIdentity,
+    session: &'a str,
+    cache_tail: bool,
+}
+
+impl WireProfile<'_> {
+    #[must_use]
+    pub const fn uses_subscription(self) -> bool {
+        self.subscription
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_cached_wire<M: WireMessage>(
+        self,
+        head: &MessagesRequest,
+        messages: &[M],
+        streaming: bool,
+        cache: Option<&WireCache>,
+    ) -> Result<PreparedWire, ClaudeError> {
+        let layout = cache.map_or_else(
+            || MessageLayout::of(messages),
+            |cache| cache.layout(messages),
+        );
+        if !self.subscription {
+            head.validate_cache_with(layout)?;
+        }
+        let wire = self.wire_body(head, messages, streaming, cache)?;
+        Ok(PreparedWire {
+            body: wire.body,
+            messages: wire.messages,
+            system: wire.system,
+            tools: wire.tools,
+            digests: wire.digests,
+            thread: None,
+            subscription: self.subscription,
+            streaming,
+            agent: !head.tools.is_empty() || head.thinking.is_some(),
+            thinking: head.thinking.is_some(),
+            thinking_updates: head
+                .thinking
+                .as_ref()
+                .and_then(|thinking| thinking.get("display"))
+                .and_then(Value::as_str)
+                == Some("updates"),
+            thinking_binding: head
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.get("block_binding").is_some()),
+            context_management: head.context_management.is_some(),
+            compaction: head.compaction.is_some()
+                || messages.first().is_some_and(WireMessage::compacted),
+            tool_changes: layout.tool_changes,
+            speed: head.speed.is_some(),
+            effort_updates: head.effort_updates,
+            structured_outputs: head
+                .output_config
+                .as_ref()
+                .is_some_and(|config| config.format.is_some()),
+        })
+    }
+
+    fn wire_body<M: WireMessage>(
+        self,
+        head: &MessagesRequest,
+        messages: &[M],
+        streaming: bool,
+        cache: Option<&WireCache>,
+    ) -> Result<WireBody, ClaudeError> {
+        if self.subscription {
+            let (body, messages) = subscription_wire::wire(
+                head,
+                messages,
+                streaming,
+                self.identity,
+                self.session,
+                self.cache_tail,
+            )?;
+            Ok(WireBody {
+                body: WireBytes::Whole(Arc::new(body)),
+                messages,
+                system: None,
+                tools: None,
+                digests: None,
+            })
+        } else {
+            let metadata = self.identity.api_metadata(self.session)?;
+            api_body(head, messages, streaming, None, cache, &metadata)
+        }
+    }
+}
+
 #[derive(Clone)]
 enum HttpConnection {
     Client(HttpClient),
@@ -2512,39 +2629,9 @@ impl ClaudeClient {
         request: &MessagesRequest,
         streaming: bool,
     ) -> Result<String, ClaudeError> {
-        self.wire_body(request, &request.messages, streaming, None)
+        self.wire_profile()
+            .wire_body(request, &request.messages, streaming, None)
             .map(|wire| wire.body.whole().to_owned())
-    }
-
-    fn wire_body<M: WireMessage>(
-        &self,
-        head: &MessagesRequest,
-        messages: &[M],
-        streaming: bool,
-        cache: Option<&WireCache>,
-    ) -> Result<WireBody, ClaudeError> {
-        if self.subscription_compatibility {
-            let (body, messages) = subscription_wire::wire(
-                head,
-                messages,
-                streaming,
-                &self.subscription_identity,
-                &self.subscription_session,
-                self.subscription_cache_tail,
-            )?;
-            Ok(WireBody {
-                body: WireBytes::Whole(Arc::new(body)),
-                messages,
-                system: None,
-                tools: None,
-                digests: None,
-            })
-        } else {
-            let metadata = self
-                .subscription_identity
-                .api_metadata(&self.subscription_session)?;
-            api_body(head, messages, streaming, None, cache, &metadata)
-        }
     }
 
     #[doc(hidden)]
@@ -2583,46 +2670,19 @@ impl ClaudeClient {
         streaming: bool,
         cache: Option<&WireCache>,
     ) -> Result<PreparedWire, ClaudeError> {
-        let layout = cache.map_or_else(
-            || MessageLayout::of(messages),
-            |cache| cache.layout(messages),
-        );
-        if !self.subscription_compatibility {
-            head.validate_cache_with(layout)?;
-        }
-        let wire = self.wire_body(head, messages, streaming, cache)?;
-        Ok(PreparedWire {
-            body: wire.body,
-            messages: wire.messages,
-            system: wire.system,
-            tools: wire.tools,
-            digests: wire.digests,
-            thread: None,
+        self.wire_profile()
+            .prepare_cached_wire(head, messages, streaming, cache)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wire_profile(&self) -> WireProfile<'_> {
+        WireProfile {
             subscription: self.subscription_compatibility,
-            streaming,
-            agent: !head.tools.is_empty() || head.thinking.is_some(),
-            thinking: head.thinking.is_some(),
-            thinking_updates: head
-                .thinking
-                .as_ref()
-                .and_then(|thinking| thinking.get("display"))
-                .and_then(Value::as_str)
-                == Some("updates"),
-            thinking_binding: head
-                .thinking
-                .as_ref()
-                .is_some_and(|thinking| thinking.get("block_binding").is_some()),
-            context_management: head.context_management.is_some(),
-            compaction: head.compaction.is_some()
-                || messages.first().is_some_and(WireMessage::compacted),
-            tool_changes: layout.tool_changes,
-            speed: head.speed.is_some(),
-            effort_updates: head.effort_updates,
-            structured_outputs: head
-                .output_config
-                .as_ref()
-                .is_some_and(|config| config.format.is_some()),
-        })
+            identity: &self.subscription_identity,
+            session: &self.subscription_session,
+            cache_tail: self.subscription_cache_tail,
+        }
     }
 
     #[doc(hidden)]
@@ -2630,7 +2690,9 @@ impl ClaudeClient {
         &self,
         request: &MessagesRequest,
     ) -> Result<Box<serde_json::value::RawValue>, ClaudeError> {
-        let wire = self.wire_body(request, &request.messages, true, None)?;
+        let wire = self
+            .wire_profile()
+            .wire_body(request, &request.messages, true, None)?;
         PreparedWire {
             body: wire.body,
             messages: wire.messages,

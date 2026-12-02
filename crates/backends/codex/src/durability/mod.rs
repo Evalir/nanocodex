@@ -29,14 +29,19 @@ use crate::{
 };
 
 mod context;
+mod extract;
 mod facts;
+mod facts_only;
 mod fold;
 mod format;
 mod registration;
 mod session;
+mod steers;
 
+pub use extract::CodexExtract;
 pub use facts::CodexFacts;
-pub use fold::{CodexDecision, CodexFold};
+pub(crate) use facts_only::open_child;
+pub use fold::{CodexDecision, CodexFold, Settings};
 pub use format::CodexCheckpointFormat;
 pub use session::DurableSessionExt;
 
@@ -44,6 +49,11 @@ const MAINTENANCE_KINDS: &[&str] = &["standalone_compaction"];
 
 impl<F> DurableAgentExt for CodexBuilder<F> {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
+        if state.facts_only()
+            && let Some(log) = state.facts()
+        {
+            return facts_only::keep_only_facts(self, &state, log).await;
+        }
         let state_id = state.state_id().to_owned();
         let (owner, checkpoint) = state
             .acquire_agent_with_initial(InitialSettings {
@@ -139,7 +149,7 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
                     .logs_facts()
                     .await
                     .map_err(nanocode_durability::agent_store_error)?;
-                let facts = CodexFacts::open(log)?;
+                let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
                 if let Some(snapshot) = based.as_ref().filter(|_| !logged) {
                     import_base(&facts, &state_id, snapshot).await?;
                 }
@@ -177,32 +187,72 @@ impl<F> DurableAgentExt for CodexBuilder<F> {
 }
 
 impl<F> CodexBuilder<F> {
-    pub(crate) fn deferred_durability(
+    pub(crate) async fn deferred_durability(
         self,
         state: &DurableSession,
         record: SessionRecord,
         notice: String,
-    ) -> (Self, Arc<AtomicBool>, JournalSeed) {
+    ) -> AgentResult<(Self, Arc<AtomicBool>, JournalSeed)> {
         let state_id = state.state_id().to_owned();
-        let (journal, seed) = state.seeded_child_journal();
+        let folded = match state.facts_only()
+            && !crate::sim::mutated(crate::sim::Mutation::DeferredJournalOnStore)
+        {
+            true => Some(Folded::open(state).await?),
+            false => None,
+        };
+        let (journal, seed) = match &folded {
+            Some(folded) => folded.scratch.seeded_child_journal(),
+            None => state.seeded_child_journal(),
+        };
         let mut builder = self.child_journal(journal);
+        if folded.is_some() {
+            builder = builder.inlined_images();
+        }
         if builder.explicit_session_id().is_none()
             && let Ok(session_id) = state_id.parse::<SessionId>()
         {
             builder = builder.session_id(session_id);
         }
         let existing = Arc::new(AtomicBool::new(false));
-        let builder = builder
-            .lineage(record.lineage.clone())
-            .default_prompt_cache_key(state_id)
-            .initial_developer_messages(vec![notice])
-            .execution_policy(Arc::new(LazyExecution::deferred(
+        let lineage = record.lineage.clone();
+        let lazy = LazyExecution {
+            facts_only: folded.is_some(),
+            folded: Slot::new(folded),
+            ..LazyExecution::deferred(
                 state.shared_store(),
                 record,
                 Arc::clone(&existing),
                 seed.claim(),
-            )));
-        (builder, existing, seed)
+            )
+        };
+        let builder = builder
+            .lineage(lineage)
+            .default_prompt_cache_key(state_id)
+            .initial_developer_messages(vec![notice])
+            .execution_policy(Arc::new(lazy));
+        Ok((builder, existing, seed))
+    }
+}
+
+struct Folded {
+    log: Arc<dyn nanocode_durability::FactLog>,
+    scratch: DurableSession,
+}
+
+impl Folded {
+    async fn open(state: &DurableSession) -> AgentResult<Self> {
+        let log = state.facts().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only durable session keeps a fact log".to_owned(),
+            ))
+        })?;
+        let scratch = DurableSession::open(
+            nanocode_durability::MemoryStore::new().map_err(agent_error)?,
+            state.state_id().to_owned(),
+        )
+        .await
+        .map_err(agent_error)?;
+        Ok(Self { log, scratch })
     }
 }
 
@@ -225,6 +275,10 @@ fn recovery(kind: &str) -> StepRecovery {
 }
 
 impl DurableExecution {
+    fn kept(&self) -> Option<&CodexFacts> {
+        self.facts.as_ref().filter(|facts| facts.keeps_only_facts())
+    }
+
     fn ready(
         owner: DurableOwner,
         session: DurableSession,
@@ -500,6 +554,9 @@ impl ExecutionPolicy for DurableExecution {
         message_id: String,
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<SteerReceiptStatus>> {
+        if let Some(facts) = self.kept() {
+            return Box::pin(steers::receipt(&self.owner, facts, message_id, input_json));
+        }
         Box::pin(async move {
             self.owner
                 .steer_receipt(message_id, &raw(input_json)?)
@@ -513,6 +570,9 @@ impl ExecutionPolicy for DurableExecution {
         operation_id: String,
         steers: Vec<(String, String)>,
     ) -> ExecutionFuture<'a, AgentResult<Vec<Option<(u32, u32)>>>> {
+        if let Some(facts) = self.kept() {
+            return Box::pin(steers::carry(&self.owner, facts, operation_id, steers));
+        }
         Box::pin(async move {
             let steers = steers
                 .into_iter()
@@ -609,6 +669,15 @@ impl ExecutionPolicy for DurableExecution {
         steer_index: u32,
         model_call_index: u32,
     ) -> ExecutionFuture<'a, AgentResult<()>> {
+        if let Some(facts) = self.kept() {
+            return Box::pin(steers::bind(
+                &self.owner,
+                facts,
+                operation_id,
+                steer_index,
+                model_call_index,
+            ));
+        }
         Box::pin(async move {
             self.owner
                 .bind_steer(operation_id, steer_index, model_call_index)
@@ -871,6 +940,9 @@ struct LazyExecution {
     created_with: SwapOption<crate::execution::InitialSettings>,
 
     deferred: Option<Deferred>,
+
+    facts_only: bool,
+    folded: Slot<Folded>,
 }
 
 impl LazyExecution {
@@ -882,6 +954,8 @@ impl LazyExecution {
             initialized: std::sync::atomic::AtomicBool::new(false),
             created_with: SwapOption::empty(),
             deferred: None,
+            facts_only: false,
+            folded: Slot::default(),
         }
     }
 
@@ -917,6 +991,15 @@ impl LazyExecution {
         let policy = self
             .ready
             .get_or_try_init(|| async {
+                if self.facts_only {
+                    let folded = self.folded.take().ok_or_else(|| {
+                        agent_error(nanocode_durability::Error::InvalidState(
+                            "a facts-only deferred session opens its scratch journal once"
+                                .to_owned(),
+                        ))
+                    })?;
+                    return self.folded_acquired(folded, initial, &committed).await;
+                }
                 let mut record = self.record.clone();
                 let mut initial_settings = None;
                 if let Some(settings) = self.created_with.load_full().map(|settings| *settings) {
@@ -995,7 +1078,7 @@ impl LazyExecution {
                             .logs_facts()
                             .await
                             .map_err(nanocode_durability::agent_store_error)?;
-                        let facts = CodexFacts::open(log)?;
+                        let facts = CodexFacts::open(log)?.keeping_only_facts(state.facts_only());
                         if let Some(payload) = based.as_ref().filter(|_| !logged) {
                             import_payload(&facts, &owner, &record.session_id, payload).await?;
                         }
@@ -1021,6 +1104,62 @@ impl LazyExecution {
             .await?;
         Ok((policy, committed.load(Ordering::SeqCst)))
     }
+
+    async fn folded_acquired(
+        &self,
+        folded: Folded,
+        initial: Option<EncodedPayload>,
+        committed: &AtomicBool,
+    ) -> AgentResult<Acquired> {
+        let Folded { log, scratch } = folded;
+        let deferred = self.deferred.as_ref().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only execution acquires only its deferred session".to_owned(),
+            ))
+        })?;
+        let facts = CodexFacts::open(log)?.keeping_only_facts(true);
+        let reopened = facts.seq().await? != 0;
+        let settings = self
+            .created_with
+            .load_full()
+            .map(|settings| InitialSettings {
+                thinking: settings.thinking,
+                service_tier: settings.service_tier,
+            });
+        let owner = match initial.filter(|_| !reopened) {
+            Some(payload) => match scratch
+                .acquire_agent_with_initial_checkpoint_and_journal(
+                    settings,
+                    payload,
+                    &deferred.journal,
+                )
+                .await
+                .map_err(agent_error)?
+            {
+                (owner, InitialAcquisition::Committed) => {
+                    committed.store(true, Ordering::SeqCst);
+                    owner
+                }
+                (owner, InitialAcquisition::Existing(_)) => owner,
+            },
+            None => scratch.acquire_agent().await.map_err(agent_error)?.0,
+        };
+        let branches = Branches {
+            store: scratch.shared_store(),
+            record: None,
+        };
+        let mut execution = DurableExecution::ready(
+            owner,
+            scratch,
+            self.record.session_id.clone(),
+            Some(branches),
+        );
+        execution.facts = Some(facts);
+        Ok(Acquired {
+            execution,
+            reopened,
+        })
+    }
 }
 
 impl ExecutionPolicy for LazyExecution {
@@ -1040,6 +1179,9 @@ impl ExecutionPolicy for LazyExecution {
         &self,
         child: &nanocode_agent_core::SessionInfo,
     ) -> AgentResult<Option<Arc<dyn ExecutionPolicy>>> {
+        if self.facts_only {
+            return Ok(None);
+        }
         let branches = Branches {
             store: self.store.clone(),
             record: Some(self.record.clone()),

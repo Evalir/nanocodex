@@ -9,6 +9,10 @@ use std::{
     time::Duration,
 };
 
+pub const EFFECT_KEY_BYTES: usize = 16;
+
+pub type EffectKey = [u8; EFFECT_KEY_BYTES];
+
 #[cfg(not(target_family = "wasm"))]
 pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -74,6 +78,7 @@ pub struct ToolContext<'a> {
     run_time: Option<Duration>,
     directory: Option<&'a std::path::Path>,
     tool_settings: ToolSettings,
+    effect_key: Option<EffectKey>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -119,6 +124,7 @@ impl<'a> ToolContext<'a> {
             run_time: None,
             directory: None,
             tool_settings: ToolSettings::DEFAULT,
+            effect_key: None,
         }
     }
 
@@ -167,6 +173,17 @@ impl<'a> ToolContext<'a> {
     #[must_use]
     pub const fn directory(self) -> Option<&'a std::path::Path> {
         self.directory
+    }
+
+    #[must_use]
+    pub const fn with_effect_key(mut self, effect_key: Option<EffectKey>) -> Self {
+        self.effect_key = effect_key;
+        self
+    }
+
+    #[must_use]
+    pub const fn effect_key(self) -> Option<EffectKey> {
+        self.effect_key
     }
 
     #[must_use]
@@ -334,6 +351,10 @@ pub trait Tool: Send + Sync + 'static {
 
     fn running_tasks(&self) -> Vec<RunningTask> {
         Vec::new()
+    }
+
+    fn background_tasks(&self) -> Vec<RunningTask> {
+        self.running_tasks()
     }
 
     #[cfg(not(target_family = "wasm"))]

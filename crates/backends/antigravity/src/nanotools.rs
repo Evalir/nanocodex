@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+const HAND_RETRY: Duration = Duration::from_secs(2);
+
 pub struct NanoTools {
     runtime: ToolRuntime,
     session: String,
@@ -23,6 +25,7 @@ pub struct NanoTools {
 pub struct Notices {
     pub notices: Vec<String>,
     pub busy: bool,
+    pub unavailable: bool,
 }
 
 #[derive(Clone)]
@@ -317,13 +320,23 @@ impl NanoTools {
             true => self.hold,
             false => Duration::ZERO,
         };
-        if let Ok(hand) = self.runtime.hand_notices(&self.session, hold).await {
-            notices.extend(hand.notices);
-            busy |= hand.busy;
-        }
+        let unavailable = match self.runtime.hand_notices(&self.session, hold).await {
+            Ok(hand) => {
+                notices.extend(hand.notices);
+                busy |= hand.busy;
+                false
+            }
+            Err(_) => {
+                if wait {
+                    nanocode_platform::sleep(self.hold.min(HAND_RETRY)).await;
+                }
+                true
+            }
+        };
         Notices {
             notices,
             busy: busy && !crate::sim::mutated(crate::sim::Mutation::BusyIgnored),
+            unavailable,
         }
     }
 

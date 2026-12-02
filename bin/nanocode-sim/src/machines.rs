@@ -7,6 +7,7 @@ use std::{
 
 mod claim;
 mod delivery;
+mod gates;
 
 pub struct Part {
     pub name: String,
@@ -365,12 +366,14 @@ pub struct Entry {
 fn models() -> Vec<Entry> {
     let mut models = delivery::models();
     models.extend(claim::models());
+    models.extend(gates::models());
     models
 }
 
 fn canaries() -> Vec<Canary> {
     let mut canaries = delivery::canaries();
     canaries.extend(claim::canaries());
+    canaries.extend(gates::canaries());
     canaries
 }
 

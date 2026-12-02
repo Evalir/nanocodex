@@ -7,6 +7,106 @@ use nanocode_durability::{EncodedPayload, Sequence, SequenceLog};
 use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 
+const HOST_CRASHED: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
+
+impl ClaudeBuilder {
+    pub(crate) fn folded_execution_policy(
+        self,
+        policy: Arc<dyn ClaudeExecutionPolicy>,
+        restored: crate::durability::Restored,
+    ) -> Result<Self> {
+        let crate::durability::Restored {
+            mut messages,
+            round,
+            previous_message_id,
+            container,
+            model,
+            summary,
+            tokens,
+            settled,
+            answer,
+            ..
+        } = restored;
+        let summary = match summary {
+            Some(summary) => {
+                messages.remove(0);
+                summary
+            }
+            None => String::new(),
+        };
+        let settled = settled && !crate::sim::mutated(crate::sim::Mutation::SettledRoundUnreplayed);
+        let replayed = match (round.iter().any(|(_, result)| result.is_none()), settled) {
+            (true, _) => messages.last(),
+            (false, true) => messages
+                .len()
+                .checked_sub(2)
+                .and_then(|at| messages.get(at)),
+            (false, false) => answer.as_ref().and_then(|_| messages.last()),
+        };
+        let (stop_reason, stop_details) = match answer {
+            Some((stop, details)) => (stop, details),
+            None => (StopReason::ToolUse, None),
+        };
+        let unresolved = match replayed {
+            Some(assistant) => Some(Box::new(MessageResponse {
+                id: previous_message_id.clone().unwrap_or_default(),
+                role: Role::Assistant,
+                model: model.unwrap_or_default(),
+                content: assistant.content.clone(),
+                stop_reason: Some(stop_reason),
+                stop_details,
+                usage: Usage {
+                    input_tokens: match crate::sim::mutated(
+                        crate::sim::Mutation::ResumeForgetsUsage,
+                    ) {
+                        true => 0,
+                        false => tokens,
+                    },
+                    ..Usage::default()
+                },
+                container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
+            })),
+            None => None,
+        };
+        if !round.is_empty() {
+            messages.push(Message::tool_results(
+                round
+                    .into_iter()
+                    .map(|(id, result)| {
+                        result.unwrap_or_else(|| {
+                            ContentBlock::tool_result_content(
+                                id,
+                                ToolResultContent::Text(HOST_CRASHED.into()),
+                                true,
+                            )
+                        })
+                    })
+                    .collect(),
+            ));
+        }
+        if messages.is_empty()
+            && summary.is_empty()
+            && previous_message_id.is_none()
+            && container.is_none()
+        {
+            return self.restored_execution_policy(policy, None);
+        }
+        let snapshot = Snapshot {
+            conversation: Conversation {
+                messages: messages.into_iter().map(HistoryMessage::from).collect(),
+                auto_compaction_suppressed: !summary.is_empty(),
+                summary,
+                previous_message_id,
+                container,
+                unresolved,
+                ..Conversation::default()
+            },
+            ..Snapshot::default()
+        };
+        self.restored_execution_policy(policy, Some(snapshot))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Deferred {
     messages: bool,
@@ -183,11 +283,13 @@ struct Loaded {
     selected: HashSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cursor {
     #[serde(skip)]
     pub(super) recovered_code_index: Option<u32>,
+    #[serde(skip)]
+    pub(super) unresolved: Option<(u32, crate::MessageResponse)>,
     pub(super) snapshot: Snapshot,
     pub(super) template: MessagesRequest,
     #[serde(default)]
@@ -253,6 +355,7 @@ impl Cursor {
             policy: state.policy.as_deref()?,
             operation: self.operation.as_deref()?,
             step: step.to_owned(),
+            held: (!state.journals_continuation()).then_some(&state.held_response),
             model_call: step
                 .strip_prefix("model-")
                 .and_then(|index| index.parse::<u32>().ok())
@@ -265,7 +368,13 @@ pub(super) struct Effect<'a> {
     policy: &'a dyn ClaudeExecutionPolicy,
     operation: &'a str,
     step: String,
+    held: Option<&'a Slot<HeldResponse>>,
     model_call: bool,
+}
+pub(super) struct HeldResponse {
+    operation: String,
+    step: String,
+    response: MessageResponse,
 }
 impl Effect<'_> {
     pub(super) fn key(&self) -> (&str, &str) {
@@ -277,6 +386,7 @@ impl Effect<'_> {
             policy: self.policy,
             operation: self.operation,
             step: format!("{scope}-{}", self.step),
+            held: self.held,
             model_call: self.model_call,
         }
     }
@@ -286,6 +396,16 @@ impl Effect<'_> {
         wire: &crate::PreparedWire,
         writes: Vec<JournalWrite>,
     ) -> Result<Step> {
+        if let Some(response) = self.held.and_then(|held| self.held_response(held)) {
+            if !writes.is_empty() {
+                self.policy
+                    .commit_writes(self.operation.to_owned(), writes, None)
+                    .await?;
+            }
+            return serde_json::to_value(&response)
+                .map(Step::Replay)
+                .map_err(provider_error);
+        }
         let request = BeginRequest {
             step_id: self.step.clone(),
             kind: if self.model_call {
@@ -294,11 +414,32 @@ impl Effect<'_> {
                 "model"
             }
             .to_owned(),
-            input: wire.durable_input().map_err(provider_error)?,
-            wire: Some(wire),
+            input: match self.held {
+                Some(_) => serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?,
+                None => wire.durable_input().map_err(provider_error)?,
+            },
+            wire: self.held.is_none().then_some(wire),
             recovery: nanocode_durability::StepRecovery::Rerun,
         };
         self.admit(writes, request).await
+    }
+    fn held_response(&self, held: &Slot<HeldResponse>) -> Option<MessageResponse> {
+        let kept = held.take()?;
+        let response = (kept.operation == self.operation && kept.step == self.step)
+            .then(|| kept.response.clone());
+        held.put(kept);
+        response
+    }
+    pub(super) fn hold(&self, response: &MessageResponse) -> bool {
+        let Some(held) = self.held else {
+            return false;
+        };
+        drop(held.put(HeldResponse {
+            operation: self.operation.to_owned(),
+            step: self.step.clone(),
+            response: response.clone(),
+        }));
+        true
     }
     pub(super) async fn begin_tool(
         &self,
@@ -421,6 +562,54 @@ pub(super) fn is_code_only_catalog(tools: &[ClaudeToolSpec]) -> bool {
                 .any(|tool| matches!(tool, ClaudeToolSpec::Client(tool) if tool.name == *name))
         })
 }
+
+struct RestoreBatch {
+    count: usize,
+    largest: u64,
+}
+
+impl RestoreBatch {
+    fn read(&mut self, records: &[EncodedPayload], share: u64) {
+        assert!(!records.is_empty(), "a restore batch reads a record");
+        assert!(
+            records.len() <= self.count,
+            "a restore batch reads at most its count"
+        );
+        let largest = records
+            .iter()
+            .filter_map(|record| record.json().ok())
+            .map(|json| json.len() as u64)
+            .max()
+            .unwrap_or(0);
+        self.largest = self.largest.max(largest).max(1);
+        let fits = usize::try_from(share / self.largest).unwrap_or(usize::MAX);
+        self.count = (self.count * RESTORE_BATCH_GROWTH).min(fits).max(1);
+    }
+}
+
+struct Indexed {
+    messages: Vec<HistoryMessage>,
+    tool_uses: Vec<String>,
+    texts: Vec<String>,
+}
+
+impl Indexed {
+    fn scan(&mut self, session_id: &str, message: &HistoryMessage) {
+        self.texts
+            .extend(background_texts(session_id, std::slice::from_ref(message)));
+        self.tool_uses.extend(
+            message
+                .view()
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                }),
+        );
+    }
+}
+
 impl State {
     pub(super) async fn load_stored(
         &self,
@@ -509,19 +698,125 @@ impl State {
                 "the policy holds no stored Claude conversation to restore".into(),
             )
         })?;
-        let pages = continuation.pages.ok_or_else(|| {
+        let mut pages = continuation.pages.ok_or_else(|| {
             NanocodeError::InvalidCheckpoint("a stored Claude conversation has no pages".into())
         })?;
+        let admits = pages.admits.take();
+        let referenced =
+            admits.is_some() || pages.messages.iter().any(|message| message.json().is_err());
+        let payloads = match referenced {
+            true => std::mem::take(&mut pages.messages),
+            false => Vec::new(),
+        };
         let mut restored = Snapshot::decode_paged(continuation.head, pages)?.conversation;
+        let texts = match referenced {
+            true => {
+                let indexed = self.indexed_messages(policy, payloads).await?;
+                restored.messages = indexed.messages;
+                if let Some(unadmitted) = admits {
+                    restored.admitted_tool_ids.extend(
+                        indexed
+                            .tool_uses
+                            .into_iter()
+                            .filter(|id| !unadmitted.contains(id)),
+                    );
+                }
+                Some(indexed.texts)
+            }
+            false => None,
+        };
         if deferred.strip {
             strip_tool_changes(&mut restored.messages);
         }
-        let stopped = stopped_background_notices(
-            &self.session_id,
-            &restored.messages,
-            &self.developer_notices.get(),
-        );
+        let queued = self.developer_notices.get();
+        let stopped = match texts {
+            Some(texts) => stopped_in_texts(&self.session_id, &texts, &queued),
+            None => stopped_background_notices(&self.session_id, &restored.messages, &queued),
+        };
         Ok((restored, stopped))
+    }
+
+    async fn indexed_messages(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        payloads: Vec<EncodedPayload>,
+    ) -> Result<Indexed> {
+        let budget = self.memory_budget.as_ref().ok_or_else(|| {
+            recovery_error("stored Claude messages restore as an index only under a bounded budget")
+        })?;
+        let bytes_max = budget
+            .bytes_max()
+            .expect("a restore indexes under a bounded budget");
+        let wanted = payloads.len();
+        let mut indexed = Indexed {
+            messages: Vec::with_capacity(wanted),
+            tool_uses: Vec::new(),
+            texts: Vec::new(),
+        };
+        let share = bytes_max / BODY_READS_IN_BUDGET / read_bytes_per_value_byte().max(1);
+        let mut batch = RestoreBatch {
+            count: 1,
+            largest: 0,
+        };
+        let mut resident = 0;
+        let mut payloads = payloads.into_iter().peekable();
+        while let Some(payload) = payloads.next() {
+            if payload.json().is_ok() {
+                let message = decode_stored(vec![payload])?
+                    .pop()
+                    .expect("a decoded record is one message");
+                indexed.scan(&self.session_id, &message);
+                indexed.messages.push(message);
+                continue;
+            }
+            let mut keys = vec![payload];
+            while keys.len() < batch.count
+                && payloads.peek().is_some_and(|next| next.json().is_err())
+            {
+                keys.extend(payloads.next());
+            }
+            let wanted = keys.len();
+            let records = policy.load_records(keys).await?;
+            if records.len() != wanted {
+                return Err(recovery_error(format!(
+                    "loading {wanted} stored Claude messages returned {}",
+                    records.len()
+                )));
+            }
+            let bytes = records
+                .iter()
+                .map(|record| record.json().map(|json| json.len() as u64))
+                .sum::<std::result::Result<u64, _>>()
+                .map_err(provider_error)?;
+            batch.read(&records, share);
+            crate::sim::loaded(0, bytes);
+            let hold = budget
+                .reserve(read_cost(bytes, bytes_max))
+                .await
+                .map_err(provider_error)?;
+            for record in records {
+                let length = record.json().map_err(provider_error)?.len() as u64;
+                let message = HistoryMessage::restored(record).map_err(provider_error)?;
+                indexed.scan(&self.session_id, &message);
+                match resident + length <= share {
+                    true => resident += length,
+                    false => message.index_only(),
+                }
+                message.committed();
+                indexed.messages.push(message);
+            }
+            assert!(
+                resident <= share,
+                "restored owners stay within one read share"
+            );
+            drop(hold);
+        }
+        assert_eq!(
+            indexed.messages.len(),
+            wanted,
+            "a restore keeps one entry per stored message"
+        );
+        Ok(indexed)
     }
 
     pub(super) fn code_only_tools(&self) -> Vec<ClaudeToolSpec> {
@@ -549,10 +844,14 @@ impl State {
             return;
         }
         for (definition, _) in self.dynamic_catalog() {
-            let admitted = cursor.template.tools.iter_mut().find_map(|tool| match tool {
-                ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
-                _ => None,
-            });
+            let admitted = cursor
+                .template
+                .tools
+                .iter_mut()
+                .find_map(|tool| match tool {
+                    ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
+                    _ => None,
+                });
             if let Some(admitted) = admitted {
                 cursor.dynamic_tool_names.insert(definition.name.clone());
                 *admitted = definition;
@@ -645,9 +944,21 @@ impl State {
             .as_deref()
             .expect("a Claude continuation loads only under a policy");
         let mut conversation = None;
-        let cursor = match policy.continuation_paged(operation.clone()).await {
-            Ok(Some(continuation)) => self
+        let held = self.held_cursor(&operation);
+        let continuation = match held {
+            Some(held) => Ok(Some(Err(held))),
+            None => policy
+                .continuation_paged(operation.clone())
+                .await
+                .map(|continuation| continuation.map(Ok)),
+        };
+        let cursor = match continuation {
+            Ok(Some(Ok(continuation))) => self
                 .continued(policy, &operation, continuation, &mut conversation)
+                .await
+                .map(Some),
+            Ok(Some(Err(held))) => self
+                .resume_cursor(policy, &operation, held, &mut conversation)
                 .await
                 .map(Some),
             Ok(None) => self
@@ -688,6 +999,24 @@ impl State {
                 .chain(std::mem::take(&mut cursor.pending))
                 .collect();
         }
+        self.resume_cursor(policy, operation, cursor, restored)
+            .await
+    }
+
+    fn held_cursor(&self, operation: &str) -> Option<Cursor> {
+        let held = self.held.take()?;
+        let resumed = (held.operation.as_deref() == Some(operation)).then(|| held.clone());
+        self.held.put(held);
+        resumed
+    }
+
+    async fn resume_cursor(
+        &self,
+        policy: &dyn ClaudeExecutionPolicy,
+        operation: &str,
+        mut cursor: Cursor,
+        restored: &mut Option<Conversation>,
+    ) -> Result<Cursor> {
         cursor.recovered_code_index = Some(cursor.index);
 
         if cursor.model_receipt_start.is_none() {
@@ -752,14 +1081,27 @@ impl State {
             model.clone_into(&mut template.model);
         }
         let kept = self.kept_prefix.get();
+        let dynamic = match self.dynamic_tools.is_empty() {
+            true => HashSet::new(),
+            false => self
+                .dynamic_catalog()
+                .into_iter()
+                .map(|(definition, _)| definition.name)
+                .collect(),
+        };
         let static_names = self
             .tools
             .iter()
             .map(|tool| tool.name.as_str())
             .chain(kept.iter().flat_map(|kept| {
                 kept.tools.iter().filter_map(|tool| match tool {
-                    ClaudeToolSpec::Client(tool) => Some(tool.name.as_str()),
-                    ClaudeToolSpec::Server(_) => None,
+                    ClaudeToolSpec::Client(tool)
+                        if !dynamic.contains(&tool.name)
+                            || crate::sim::mutated(crate::sim::Mutation::KeptToolsStayStatic) =>
+                    {
+                        Some(tool.name.as_str())
+                    }
+                    ClaudeToolSpec::Client(_) | ClaudeToolSpec::Server(_) => None,
                 })
             }))
             .collect::<HashSet<_>>();
@@ -779,6 +1121,7 @@ impl State {
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut cursor = Cursor {
             recovered_code_index: None,
+            unresolved: None,
             lifecycle_turn_id: candidate_id("lifecycle"),
             stop_hook_active: false,
             finish_checked: false,
@@ -821,6 +1164,36 @@ impl State {
         if self.policy.is_some() && self.task_board.is_some() {
             cursor.parallel = false;
         }
+        if let (Some(policy), Some(operation)) = (&self.policy, operation)
+            && let Some(calls) = policy.resumed(operation)
+            && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
+        {
+            cursor.prepared = true;
+            cursor.index = calls;
+            if let Some(round) = conversation.unresolved.take()
+                && let Some(index) = calls.checked_sub(1)
+                && !crate::sim::mutated(crate::sim::Mutation::UnresolvedReadReportedUnknown)
+            {
+                let answered = conversation
+                    .messages
+                    .last()
+                    .is_some_and(|last| last.role() == Role::Assistant);
+                let results = if answered {
+                    None
+                } else {
+                    conversation.messages.pop()
+                };
+                let assistant = conversation.messages.pop();
+                assert!(
+                    (answered || results.is_some()) && assistant.is_some(),
+                    "an unresolved round or a final answer ends the restored conversation"
+                );
+                cursor.index = index;
+                cursor.unresolved = Some((index, *round));
+            }
+            cursor.pending = conversation.packed_messages();
+            journal.operation.clone_from(&cursor.operation);
+        }
         Ok(cursor)
     }
 
@@ -852,6 +1225,12 @@ impl State {
             .is_some_and(|policy| policy.pages_messages())
     }
 
+    fn journals_continuation(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_none_or(|policy| policy.journals_continuation())
+    }
+
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &[HistoryMessage]) {
         if self.persists(cursor) {
             cursor.pending = pending.to_vec();
@@ -869,7 +1248,23 @@ impl State {
             cursor.tool_search = false;
         }
 
-        if self.persists(cursor) {
+        if self.persists(cursor) && !self.journals_continuation() {
+            let mut snapshot = self.snapshot(conversation).await?;
+            snapshot.context = None;
+            let mut held = cursor.clone();
+            held.snapshot = snapshot;
+            if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let round = held.index;
+                drop(self.held.put(held));
+                if let (Some(policy), Some(operation)) =
+                    (self.policy.as_deref(), cursor.operation.as_deref())
+                {
+                    policy.passed(operation, round);
+                }
+            }
+            journal.operation.clone_from(&cursor.operation);
+            self.persistence_ready.notify_waiters();
+        } else if self.persists(cursor) {
             cursor.snapshot = self.snapshot(&Conversation::default()).await?;
             cursor.snapshot.context = None;
             cursor.snapshot.conversation = std::mem::take(conversation);
@@ -1029,6 +1424,21 @@ impl State {
         policy: &Arc<dyn ClaudeExecutionPolicy>,
         result: &Result<TurnResult>,
     ) -> Result<(EncodedState, Settlement)> {
+        if !policy.journals_continuation() {
+            let settlement = settlement_of(result, None)?;
+            if !matches!(settlement, Settlement::FailAttempt(_)) {
+                drop(self.held.take());
+                drop(self.held_response.take());
+            }
+            let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
+            return Ok((
+                EncodedState {
+                    json,
+                    records: Vec::new(),
+                },
+                settlement,
+            ));
+        }
         let mut snapshot = self.snapshot(&Conversation::default()).await?;
         snapshot.conversation = std::mem::take(conversation);
         let mut paging = self.paging.take().unwrap_or_default();
@@ -1037,21 +1447,13 @@ impl State {
         self.paging.put(paging);
         *conversation = snapshot.conversation;
         let checkpoint = checkpoint?;
-        let settlement = match result {
-            Ok(result) => Settlement::Complete(turn_output(
-                result,
-                conversation
-                    .messages
-                    .last()
-                    .filter(|_| policy.pages_messages()),
-            )?),
-            Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
-            Err(error @ NanocodeError::TurnStopped) => Settlement::FailAttempt(error.to_string()),
-            Err(NanocodeError::Response(error)) if error.retryable() => {
-                Settlement::FailAttempt(error.to_string())
-            }
-            Err(error) => Settlement::Fail(error.to_string()),
-        };
+        let settlement = settlement_of(
+            result,
+            conversation
+                .messages
+                .last()
+                .filter(|_| policy.pages_messages()),
+        )?;
         Ok((checkpoint, settlement))
     }
 
@@ -1067,7 +1469,7 @@ impl State {
     pub(super) async fn durable_tool(
         &self,
         control: (&Cursor, &Cancellation),
-        call: (&str, &str, &Value),
+        call: (&str, &str, Value),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
         journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
@@ -1093,15 +1495,23 @@ impl State {
         let admitted = if let Some(effect) = &effect {
             effect
                 .begin_tool(
-                    serde_json::value::to_raw_value(&Call { id, input, name })
-                        .map_err(provider_error)?,
+                    serde_json::value::to_raw_value(&Call {
+                        id,
+                        input: &input,
+                        name,
+                    })
+                    .map_err(provider_error)?,
                     writes,
                 )
                 .await?
         } else {
             Step::Execute
         };
-        let interrupted = matches!(&admitted, Step::Interrupted);
+        let interrupted = match &admitted {
+            Step::Interrupted => true,
+            Step::Replay(_) => false,
+            Step::Execute => self.unanswered_intent(id).await?,
+        };
         if let Step::Replay(value) = admitted {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1138,16 +1548,16 @@ impl State {
             ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
         };
         let recovered = match handler {
-            Some(handler) if interrupted => {
-                self.recover_tool(id, name, input, handler, events, (cursor, cancel))
+            Some(_) if interrupted => {
+                self.recover_tool(id, name, events, (cursor, cancel))
                     .await?
             }
             _ => Recovered::Unknown,
         };
         let undispatched = matches!(recovered, Recovered::NotDispatched);
-        let recovered = match recovered {
-            Recovered::Reply(block) => Some(block),
-            Recovered::NotDispatched | Recovered::Unknown => None,
+        let recovered = match (recovered, handler) {
+            (Recovered::Reply(reply), Some(handler)) => Some((reply, handler)),
+            _ => None,
         };
         let interrupted = interrupted && recovered.is_none() && !undispatched;
         let checked = handler
@@ -1155,32 +1565,58 @@ impl State {
             .and_then(|_| {
                 cursor.template.tools.iter().find_map(|tool| match tool {
                     ClaudeToolSpec::Client(tool) if tool.name == name => Some(
-                        crate::tools::input::validate(name, tool.input_schema.as_value(), input),
+                        crate::tools::input::validate(name, tool.input_schema.as_value(), &input),
                     ),
                     _ => None,
                 })
             });
-        let called = match &checked {
-            Some(Ok(Some(coerced))) => coerced,
-            _ => input,
+        let unparsed = input
+            .as_object()
+            .filter(|input| input.len() == 1)
+            .and_then(|input| input.get("__unparsedToolInput"))
+            .map(|unparsed| {
+                (
+                    unparsed
+                        .get("raw")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    unparsed.get("len").and_then(Value::as_u64),
+                )
+            });
+        let (called, invalid) = match checked {
+            _ if recovered.is_some() => (input, None),
+            Some(Ok(Some(coerced))) => (coerced, None),
+            Some(Err(error)) => (input, Some(error)),
+            Some(Ok(None)) | None => (input, None),
         };
-        let result = if let Some(recovered) = recovered {
-            recovered
-        } else if interrupted && let Some(settled) = self.settled_fact(id).await? {
+        let result = if let Some((reply, handler)) = recovered {
+            self.call_tool(
+                id,
+                name,
+                called,
+                handler,
+                events,
+                (cursor, cancel, Some(reply)),
+            )
+            .await?
+        } else if (interrupted
+            || cursor
+                .unresolved
+                .as_ref()
+                .is_some_and(|(at, _)| *at == index))
+            && let Some(settled) = self.settled_fact(id).await?
+        {
             settled
         } else if interrupted {
-            ContentBlock::tool_result_content(id, ToolResultContent::Text("Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.".into()), true)
+            let content = ToolResultContent::Text(HOST_CRASHED.into());
+            if self.facts().is_some_and(|facts| facts.facts_only()) {
+                self.fact_result(id, &content, true, None).await?;
+            }
+            ContentBlock::tool_result_content(id, content, true)
         } else if cancel.is_cancelled() {
             unknown()
         } else if handler.is_some()
-            && let Some(unparsed) = input
-                .as_object()
-                .filter(|input| input.len() == 1)
-                .and_then(|input| input.get("__unparsedToolInput"))
-            && let (Some(raw), Some(len)) = (
-                unparsed.get("raw").and_then(Value::as_str),
-                unparsed.get("len").and_then(Value::as_u64),
-            )
+            && let Some((Some(raw), Some(len))) = &unparsed
         {
             let mut units = 0;
             let shown: String = raw
@@ -1198,7 +1634,7 @@ impl State {
                 )),
                 true,
             )
-        } else if let Some(Err(error)) = &checked {
+        } else if let Some(error) = &invalid {
             ContentBlock::tool_result_content(
                 id,
                 ToolResultContent::Text(format!(
@@ -1290,7 +1726,7 @@ impl State {
                     "call_id": id,
                     "tool": name,
                     "status": "unknown",
-                    "result": "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.",
+                    "result": HOST_CRASHED,
                     "outcome_unknown": true,
                     "duration_ns": 0,
                     "started_after_ns": null,
@@ -1609,7 +2045,33 @@ pub(super) async fn load_paged(
             EncodedPayload::from_key(&original)
         })
         .collect::<Vec<_>>();
-    let loaded = policy.load_records(records).await?;
+    let loaded = match policy.load_records(records.clone()).await {
+        Ok(loaded) => loaded,
+        Err(error) if super::facts::missing_record(&error) => {
+            let mut kept = Vec::with_capacity(messages.len());
+            for (message, record) in messages.iter().zip(records) {
+                match policy.load_records(vec![record]).await {
+                    Ok(loaded) => {
+                        let [record] =
+                            <[EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+                                recovery_error(format!(
+                                    "loading a paged message returned {}",
+                                    loaded.len()
+                                ))
+                            })?;
+                        let json = record.json().map_err(provider_error)?;
+                        kept.push(HistoryMessage::loaded(json).map_err(provider_error)?);
+                    }
+                    Err(error) if super::facts::missing_record(&error) => {
+                        kept.push(message.cleared());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(kept);
+        }
+        Err(error) => return Err(error),
+    };
     if loaded.len() != messages.len() {
         return Err(recovery_error(format!(
             "loading {} paged messages returned {}",
@@ -1699,7 +2161,7 @@ struct PagedCursor<'a> {
 
 #[derive(Serialize)]
 struct AdmittedBase<'a> {
-    ids: &'a BTreeSet<Arc<str>>,
+    ids: &'a BTreeSet<&'a str>,
 }
 
 const fn unskipped(skip: &usize) -> bool {
@@ -1772,16 +2234,17 @@ impl Detached {
             }
         }
         for message in &paging.messages.items[unchanged..] {
-            tools.unlist_message(message, &self.admitted_tool_ids);
+            tools.unlist_message(message);
         }
         for message in &self.messages[unchanged..] {
             tools.list_message(message, &self.admitted_tool_ids);
         }
+        tools.drop_unlisted(&self.admitted_tool_ids);
         tools.admit_new(&self.admitted_tool_ids);
         if settled {
             tools.settle(self.admitted_tool_ids.len());
         }
-        let admitted_base = tools.base_record()?;
+        let admitted_base = tools.base_record(&self.admitted_tool_ids)?;
         if let Some(base) = &admitted_base {
             records.push(base.clone());
         }
@@ -1831,15 +2294,24 @@ impl Detached {
 }
 
 #[derive(Default)]
+enum BaseRecord {
+    #[default]
+    Stale,
+    Empty,
+    Encoded(EncodedPayload),
+}
+
+#[derive(Default)]
 struct ToolIds {
     epoch: u64,
     seen: usize,
     mark: usize,
     listed: HashMap<Arc<str>, u32>,
     recent: BTreeSet<Arc<str>>,
-    base: BTreeSet<Arc<str>>,
     unadmitted: BTreeSet<Arc<str>>,
-    base_record: Option<EncodedPayload>,
+    base: BaseRecord,
+    dropped: Vec<Arc<str>>,
+    kept: BTreeSet<Arc<str>>,
 }
 
 impl ToolIds {
@@ -1851,26 +2323,17 @@ impl ToolIds {
         }
     }
 
-    fn tool_uses(message: &HistoryMessage) -> Vec<String> {
-        if message.role() != Role::Assistant || !message.mentions("tool_use") {
-            return Vec::new();
+    fn based<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        self.base = BaseRecord::Stale;
+        if crate::sim::mutated(crate::sim::Mutation::AdmittedBaseKept) {
+            self.kept.extend(ids.map(Arc::from));
         }
-        message
-            .view()
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-                _ => None,
-            })
-            .collect()
     }
 
     fn unlisted(&mut self, id: &str, admitted: &history::AdmittedIds) {
         match admitted.position(id) {
             Some(position) if position < self.mark => {
-                self.base.insert(id.into());
-                self.base_record = None;
+                self.based(std::iter::once(id));
             }
             Some(_) => {
                 self.recent.insert(id.into());
@@ -1882,17 +2345,18 @@ impl ToolIds {
     }
 
     fn list_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &Self::tool_uses(message) {
+        for id in &history::tool_use_ids(message) {
             let id = id.as_str();
-            let count = self.listed.entry(id.into()).or_insert(0);
-            *count += 1;
-            if *count > 1 {
+            if let Some(count) = self.listed.get_mut(id) {
+                *count += 1;
                 continue;
             }
-            if admitted.contains(id) {
+            self.listed.insert(id.into(), 1);
+            if let Some(position) = admitted.position(id) {
                 self.recent.remove(id);
-                if self.base.remove(id) {
-                    self.base_record = None;
+                if position < self.mark {
+                    self.base = BaseRecord::Stale;
+                    self.kept.remove(id);
                 }
             } else {
                 self.unadmitted.insert(id.into());
@@ -1900,18 +2364,26 @@ impl ToolIds {
         }
     }
 
-    fn unlist_message(&mut self, message: &HistoryMessage, admitted: &history::AdmittedIds) {
-        for id in &Self::tool_uses(message) {
-            let id = id.as_str();
-            let Some(count) = self.listed.get_mut(id) else {
+    fn unlist_message(&mut self, message: &HistoryMessage) {
+        for id in history::tool_use_ids(message) {
+            let Some(count) = self.listed.get_mut(id.as_str()).filter(|count| **count > 0) else {
                 continue;
             };
             *count -= 1;
             if *count == 0 {
-                self.listed.remove(id);
-                self.unlisted(id, admitted);
+                self.dropped.push(id.into());
             }
         }
+    }
+
+    fn drop_unlisted(&mut self, admitted: &history::AdmittedIds) {
+        for id in std::mem::take(&mut self.dropped) {
+            if self.listed.get(&id) == Some(&0) {
+                self.listed.remove(&id);
+                self.unlisted(&id, admitted);
+            }
+        }
+        assert!(self.dropped.is_empty(), "every dropped tool id is settled");
     }
 
     fn admit_new(&mut self, admitted: &history::AdmittedIds) {
@@ -1926,24 +2398,34 @@ impl ToolIds {
     }
 
     fn settle(&mut self, mark: usize) {
+        assert!(mark >= self.mark, "a settled mark never moves back");
         self.mark = mark;
         if !self.recent.is_empty() {
-            self.base.append(&mut self.recent);
-            self.base_record = None;
+            let recent = std::mem::take(&mut self.recent);
+            self.based(recent.iter().map(|id| &**id));
         }
+        assert!(self.recent.is_empty(), "a settle leaves no recent tool ids");
     }
 
-    fn base_record(&mut self) -> Result<Option<EncodedPayload>> {
-        if self.base.is_empty() {
-            return Ok(None);
+    fn base_record(&mut self, admitted: &history::AdmittedIds) -> Result<Option<EncodedPayload>> {
+        if matches!(self.base, BaseRecord::Stale) {
+            let ids = admitted
+                .before(self.mark)
+                .filter(|id| !self.listed.contains_key(*id))
+                .map(|id| &**id)
+                .collect::<BTreeSet<_>>();
+            self.base = if ids.is_empty() {
+                BaseRecord::Empty
+            } else {
+                BaseRecord::Encoded(
+                    EncodedPayload::encode(&AdmittedBase { ids: &ids }).map_err(provider_error)?,
+                )
+            };
         }
-        if self.base_record.is_none() {
-            self.base_record = Some(
-                EncodedPayload::encode(&AdmittedBase { ids: &self.base })
-                    .map_err(provider_error)?,
-            );
-        }
-        Ok(self.base_record.clone())
+        Ok(match &self.base {
+            BaseRecord::Encoded(record) => Some(record.clone()),
+            BaseRecord::Stale | BaseRecord::Empty => None,
+        })
     }
 }
 
@@ -1956,6 +2438,9 @@ struct TemplatePrompt<'a> {
 }
 
 const BODY_READS_IN_BUDGET: u64 = 4;
+const RECORDS_KEPT_IN_BUDGET: u64 = 4;
+const RECORDS_STATE: &str = "";
+const RESTORE_BATCH_GROWTH: usize = 2;
 const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
 const RECORD_READ_IN_BUDGET: u64 = 2;
 
@@ -1982,6 +2467,9 @@ fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
 pub(super) struct StoredRecords {
     policy: Arc<dyn ClaudeExecutionPolicy>,
     budget: nanocode_sync::Budget,
+    kept: nanocode_durability::RecordCache,
+    hits: std::sync::atomic::AtomicU64,
+    spilled: std::sync::atomic::AtomicBool,
 }
 
 impl StoredRecords {
@@ -1989,11 +2477,97 @@ impl StoredRecords {
         policy: Arc<dyn ClaudeExecutionPolicy>,
         budget: nanocode_sync::Budget,
     ) -> Self {
-        assert!(
-            budget.is_bounded(),
-            "stored records read under a bounded budget"
+        let bytes_max = budget
+            .bytes_max()
+            .expect("stored records read under a bounded budget");
+        let kept_bytes =
+            usize::try_from(bytes_max / RECORDS_KEPT_IN_BUDGET).expect("a budget share fits usize");
+        let kept = nanocode_durability::RecordCache::new(kept_bytes)
+            .expect("a record cache needs no I/O")
+            .with_memory_budget(budget.clone());
+        Self {
+            policy,
+            budget,
+            kept,
+            hits: std::sync::atomic::AtomicU64::new(0),
+            spilled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn spilled(&self) -> bool {
+        crate::sim::mutated(crate::sim::Mutation::RecordsUnkept)
+            || self.spilled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn kept(&self, keys: &[Arc<str>]) -> Vec<Option<Arc<str>>> {
+        if self.spilled() {
+            return vec![None; keys.len()];
+        }
+        let keys = keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        let kept = self.kept.get(RECORDS_STATE, &keys);
+        assert_eq!(kept.len(), keys.len(), "a kept lookup answers every key");
+        let hits = kept.iter().flatten().count() as u64;
+        self.hits
+            .fetch_add(hits, std::sync::atomic::Ordering::AcqRel);
+        kept
+    }
+
+    async fn load(
+        &self,
+        keys: Vec<Arc<str>>,
+        bytes: u64,
+    ) -> std::result::Result<(Vec<Arc<str>>, nanocode_sync::Reservation), crate::ClaudeError> {
+        let wanted = keys.len();
+        let bytes_max = self
+            .budget
+            .bytes_max()
+            .expect("stored records read under a bounded budget");
+        let reading = self
+            .budget
+            .reserve(read_cost(bytes, bytes_max))
+            .await
+            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+        let loaded = self
+            .policy
+            .load_records(
+                keys.iter()
+                    .map(|key| EncodedPayload::from_key(key))
+                    .collect(),
+            )
+            .await
+            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+        let records = loaded
+            .iter()
+            .map(EncodedPayload::shared_json)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+        assert_eq!(
+            records.len(),
+            wanted,
+            "a record read returns every key it was given"
         );
-        Self { policy, budget }
+        self.keep(&keys, &records);
+        Ok((records, reading))
+    }
+
+    fn keep(&self, keys: &[Arc<str>], records: &[Arc<str>]) {
+        if self.spilled() {
+            return;
+        }
+        let batch = || {
+            keys.iter()
+                .zip(records)
+                .map(|(key, record)| (key.to_string(), Arc::clone(record)))
+                .collect::<Vec<_>>()
+        };
+        if self.kept.put_whole(RECORDS_STATE, batch()) {
+            return;
+        }
+        let hits = self.hits.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if hits == 0 || !self.kept.put_whole(RECORDS_STATE, batch()) {
+            self.spilled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -2006,6 +2580,23 @@ impl crate::RecordSource for StoredRecords {
             / read_bytes_per_value_byte().max(1)
     }
 
+    fn hold(
+        &self,
+        bytes: u64,
+    ) -> crate::transport::layer::BoxFuture<'_, std::result::Result<crate::Hold, crate::ClaudeError>>
+    {
+        Box::pin(async move {
+            let held = self
+                .budget
+                .reserve(bytes)
+                .await
+                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
+            assert_eq!(held.bytes(), bytes, "a chunk hold reserves its bytes");
+            let hold: crate::Hold = Box::new(held);
+            Ok(hold)
+        })
+    }
+
     fn read(
         &self,
         keys: Vec<Arc<str>>,
@@ -2016,36 +2607,30 @@ impl crate::RecordSource for StoredRecords {
     > {
         Box::pin(async move {
             let wanted = keys.len();
-            let bytes_max = self
-                .budget
-                .bytes_max()
-                .expect("stored records read under a bounded budget");
-            let reading = self
-                .budget
-                .reserve(read_cost(bytes, bytes_max))
-                .await
-                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            let loaded = self
-                .policy
-                .load_records(
-                    keys.iter()
-                        .map(|key| EncodedPayload::from_key(key))
-                        .collect(),
-                )
-                .await
-                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            let records = loaded
+            let mut records = self.kept(&keys);
+            let missing = keys
                 .iter()
-                .map(EncodedPayload::shared_json)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|error| crate::ClaudeError::Protocol(error.to_string()))?;
-            assert_eq!(
-                records.len(),
-                wanted,
-                "a record read returns every key it was given"
-            );
-            let mut hold = reading;
-            hold.shrink(bytes.min(hold.bytes()));
+                .zip(&records)
+                .filter(|(_, kept)| kept.is_none())
+                .map(|(key, _)| Arc::clone(key))
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                let records = records.into_iter().flatten().collect::<Vec<_>>();
+                assert_eq!(records.len(), wanted, "kept records answer every key");
+                let hold: crate::Hold = Box::new(());
+                return Ok(crate::RecordBatch { records, hold });
+            }
+            let kept_bytes = records.iter().flatten().map(|record| record.len() as u64);
+            let missing_bytes = bytes.saturating_sub(kept_bytes.sum());
+            let (loaded, mut hold) = self.load(missing, missing_bytes).await?;
+            let mut loaded = loaded.into_iter();
+            for slot in records.iter_mut().filter(|slot| slot.is_none()) {
+                *slot = loaded.next();
+            }
+            assert!(loaded.next().is_none(), "every loaded record fills a slot");
+            let records = records.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(records.len(), wanted, "a record read returns every key");
+            hold.shrink(missing_bytes.min(hold.bytes()));
             Ok(crate::RecordBatch {
                 records,
                 hold: Box::new(hold),
@@ -2616,6 +3201,18 @@ fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Resul
         .map_err(provider_error)
 }
 
+fn settlement_of(result: &Result<TurnResult>, last: Option<&HistoryMessage>) -> Result<Settlement> {
+    Ok(match result {
+        Ok(result) => Settlement::Complete(turn_output(result, last)?),
+        Err(NanocodeError::TurnCancelled) => Settlement::Cancel,
+        Err(error @ NanocodeError::TurnStopped) => Settlement::FailAttempt(error.to_string()),
+        Err(NanocodeError::Response(error)) if error.retryable() => {
+            Settlement::FailAttempt(error.to_string())
+        }
+        Err(error) => Settlement::Fail(error.to_string()),
+    })
+}
+
 fn turn_output(result: &TurnResult, last: Option<&HistoryMessage>) -> Result<Box<RawValue>> {
     let final_message = result.final_message();
     let record = last
@@ -2965,6 +3562,141 @@ fn unavailable(name: &str, tools: &[ClaudeToolSpec]) -> String {
         },
     };
     format!("<tool_use_error>Error: No such tool available: {name}{hint}</tool_use_error>")
+}
+
+impl ClaudeBuilder {
+    pub(crate) fn folded_standing(mut self, standing: crate::durability::Standing) -> Self {
+        if crate::sim::mutated(crate::sim::Mutation::StandingUnrestored) {
+            return self;
+        }
+        let Some(snapshot) = self.restored.as_mut() else {
+            return self;
+        };
+        let crate::durability::Standing {
+            course,
+            effort_pin,
+            active_context_tokens,
+            tokens_anchor,
+            suppressed,
+            rapid_compactions,
+            rounds_since_compaction,
+            tasks,
+            code_rounds,
+            code_omitted,
+        } = standing;
+        snapshot.tasks = tasks;
+        let conversation = &mut snapshot.conversation;
+        conversation.effort_pin = effort_pin;
+        conversation.fallback_latch = course.fallback_latch;
+        conversation.escalated = course.escalated;
+        conversation.summary_refused = course.summary_refused
+            && !crate::sim::mutated(crate::sim::Mutation::SummaryRefusalForgotten);
+        if let Some(tokens) = active_context_tokens {
+            conversation.active_context_tokens = tokens;
+        }
+        conversation.auto_compaction_suppressed |= suppressed;
+        if !crate::sim::mutated(crate::sim::Mutation::CompactionPaceUnrestored) {
+            conversation.rapid_compactions = rapid_compactions;
+            conversation.rounds_since_compaction = rounds_since_compaction;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::TokensAnchorUnrestored) {
+            conversation.tokens_anchor = tokens_anchor;
+        }
+        conversation.tool_error_streak = course.tool_error_streak;
+        conversation.code_calls = code_rounds
+            .into_iter()
+            .map(history::CodeRound::from)
+            .collect();
+        conversation.code_calls_omitted_rounds = code_omitted;
+        self
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn fresh_tasks(tasks: &Value) -> bool {
+    crate::tools::tasks::ClaudeTasks::new()
+        .snapshot()
+        .is_ok_and(|fresh| fresh == *tasks)
+}
+
+#[cfg(target_family = "wasm")]
+const fn fresh_tasks(_: &Value) -> bool {
+    true
+}
+
+impl State {
+    pub(super) async fn sync_standing(
+        &self,
+        turn: &str,
+        conversation: &Conversation,
+    ) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        if conversation.code_call_pages.is_some() {
+            return Err(provider_error(
+                "a facts-only Claude session keeps every code round in memory",
+            ));
+        }
+        let course = crate::durability::ClaudeCourse {
+            fallback_latch: conversation.fallback_latch.clone(),
+            escalated: conversation.escalated,
+            tool_error_streak: conversation.tool_error_streak,
+            summary_refused: self.summary_refused.load(Ordering::SeqCst),
+        };
+        let tasks = self
+            .task_snapshot()?
+            .map(|tasks| (fresh_tasks(&tasks), tasks));
+        let (course, tasks, written) = facts
+            .read(move |fold| {
+                let tasks = tasks.and_then(|(fresh, tasks)| {
+                    let changed = fold.tasks().map_or(!fresh, |kept| *kept != tasks);
+                    changed.then_some(tasks)
+                });
+                (
+                    (*fold.course() != course).then_some(course),
+                    tasks,
+                    fold.code_rounds_total(),
+                )
+            })
+            .await?;
+        if let Some(course) = course {
+            facts
+                .decide(turn, crate::durability::ClaudeDecision::Course(course))
+                .await?;
+        }
+        if let Some(tasks) = tasks {
+            facts
+                .decide(turn, crate::durability::ClaudeDecision::Tasks(tasks))
+                .await?;
+        }
+        let held = conversation.code_calls.len();
+        let omitted = conversation.code_calls_omitted_rounds;
+        let total = omitted + held as u64;
+        if total == written {
+            return Ok(());
+        }
+        let added = total
+            .checked_sub(written)
+            .ok_or_else(|| provider_error("Claude code rounds count backwards"))?;
+        let carried = usize::try_from(added).map_or(held, |added| added.min(held));
+        let rounds = conversation.code_calls[held - carried..]
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()
+            .map_err(provider_error)?;
+        facts
+            .decide(
+                turn,
+                crate::durability::ClaudeDecision::CodeCalls {
+                    total,
+                    omitted,
+                    rounds,
+                },
+            )
+            .await
+            .map(drop)
+    }
 }
 
 #[cfg(test)]

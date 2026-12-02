@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod cells;
+mod writeset;
 
 const THREAD: &str = "warm";
 const STATE: &str = "agent";
@@ -304,15 +305,15 @@ fn records(rng: &mut Rng, shape: Shape, at: u64) -> Vec<StoreRecord> {
     vec![
         StoreRecord {
             key: key(1, at),
-            value: Arc::from(format!("={message}")),
+            value: Arc::<str>::from(format!("={message}")).into(),
         },
         StoreRecord {
             key: key(2, at),
-            value: Arc::from(format!("={}", json!({"messages": messages}))),
+            value: Arc::<str>::from(format!("={}", json!({"messages": messages}))).into(),
         },
         StoreRecord {
             key: key(3, at),
-            value: Arc::from(format!("={}", json!({"pages": pages}))),
+            value: Arc::<str>::from(format!("={}", json!({"pages": pages}))).into(),
         },
     ]
 }
@@ -1404,6 +1405,9 @@ fn live_report(args: &[String]) -> std::process::ExitCode {
 }
 
 pub fn main(args: &[String]) -> std::process::ExitCode {
+    if args.iter().any(|arg| arg == "--writeset") {
+        return writeset::main(args);
+    }
     if args.iter().any(|arg| arg == "--live") {
         return live_report(args);
     }

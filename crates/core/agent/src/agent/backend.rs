@@ -263,6 +263,10 @@ pub trait ChildJournalStore: Send + Sync + 'static {
     fn verifies_records(&self) -> bool {
         false
     }
+
+    fn keeps_only_facts(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -484,6 +488,10 @@ pub trait LifecycleBackend: Send + Sync + 'static {
     }
 
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>>;
+
+    fn end_after_tools(&self, _key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        unsupported("end_after_tools")
+    }
 
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         unsupported("cancel_active_turn")

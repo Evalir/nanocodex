@@ -85,6 +85,12 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
                 lineage.root_session_id.as_str()
             }),
     )
+    .with_origin(
+        builder
+            .lineage
+            .as_ref()
+            .map_or(Origin::Root, |lineage| lineage.origin),
+    )
     .with_native_model_id(builder.claude.model.as_str())
     .with_child_journal(builder.child_journal.clone());
     if let Some(factory) = &builder.spawn_factory {
@@ -433,6 +439,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
     let restore_span =
         nanocode_trace::info_span!(target: "nanocode", "claude.build.restore").entered();
     let mut restored = builder.restored.unwrap_or_default();
+    let summary_refused = restored.conversation.summary_refused;
     restored
         .developer_notices
         .extend(std::mem::take(&mut builder.initial_developer_notices));
@@ -566,6 +573,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         parking: parked::Parking::default(),
         thinking_mode: AtomicThinkingMode::new(builder.thinking_mode),
         keep_thinking: builder.keep_thinking,
+        thinking_retention: builder.thinking_retention,
         fast_mode: AtomicBool::new(builder.fast_mode),
         message_diagnostics: builder.message_diagnostics,
         tool_input_deltas: builder.tool_input_deltas,
@@ -591,7 +599,16 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         context_window_tokens: builder.context_window_tokens,
         auto_compact_window_tokens: builder.auto_compact_window_tokens,
         auto_compact_token_limit: Atom::default(),
-        images: builder.images,
+        images: match builder
+            .policy
+            .as_deref()
+            .and_then(ClaudeExecutionPolicy::facts)
+            .is_some_and(crate::durability::ClaudeFacts::facts_only)
+            && !crate::sim::mutated(crate::sim::Mutation::ImagesKeptAsBlobs)
+        {
+            true => builder.images.inlined(),
+            false => builder.images,
+        },
         session_id,
         lineage,
         conversation_id,
@@ -659,6 +676,8 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
         paging: Slot::default(),
+        held: Slot::default(),
+        held_response: Slot::default(),
         memory_budget,
         conversation: Desk::spawn(restored.conversation)?,
         round_boundary: Atom::new(round_boundary),
@@ -679,7 +698,7 @@ pub(super) fn build(mut builder: ClaudeBuilder) -> Result<(Agent, AgentEvents)> 
         sent_prefix: Atom::default(),
         offered: std::sync::OnceLock::new(),
         boundary_stale: AtomicBool::new(false),
-        summary_refused: AtomicBool::new(false),
+        summary_refused: AtomicBool::new(summary_refused),
         policy: builder.policy,
         session: crate::session::Session::spawn()?,
         idle: Notify::new(),

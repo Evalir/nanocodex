@@ -236,9 +236,13 @@ impl ComputerConfig {
         match std::env::var("NANOCODE_CUA").as_deref() {
             Ok("cua-driver") => Self::cua_driver(),
             Ok("sky") => Self::installed(),
-            Ok(other) => {
-                Err(format!("NANOCODE_CUA must be cua-driver or sky, not {other:?}").into())
-            }
+            Ok("mcp") => Err(
+                "NANOCODE_CUA=mcp serves the computer tool from NANOCODE_CUA_MCP, not the cua_repl tools"
+                    .into(),
+            ),
+            Ok(other) => Err(
+                format!("NANOCODE_CUA must be cua-driver, sky or mcp, not {other:?}").into(),
+            ),
             Err(_)
                 if cfg!(target_os = "linux")
                     && std::env::var_os("CUA_DRIVER_PATH").is_none()

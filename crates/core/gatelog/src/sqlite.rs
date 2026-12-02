@@ -1,0 +1,576 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use nanocode_durability_core::{Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlSink, StoreError};
+
+use crate::sql::{Rows, SqlGates, invalid, present, signed, unhex, unsigned};
+use crate::store::{
+    ChunkKey, ChunkSink, GateError, Head, LiveSink, Resolution, Session, Tip, check, resolve,
+};
+use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, pack_chunks, unpack_chunks};
+
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS mws_root (session INTEGER PRIMARY KEY, slot INTEGER NOT NULL, root INTEGER NOT NULL, id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS mws_gate (id INTEGER PRIMARY KEY, body BLOB NOT NULL, chunks BLOB)",
+    "CREATE TABLE IF NOT EXISTS mws_spill (gate INTEGER NOT NULL, piece INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (gate, piece)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS mws_template (digest BLOB PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID",
+];
+
+const ENROL: &str = "INSERT INTO mws_root (session, slot, root, id) VALUES (CAST(?1 AS INTEGER), (SELECT coalesce(max(slot), 0) + 1 FROM mws_root), 0, ?2) ON CONFLICT (session) DO NOTHING";
+
+const MOVE_ROOT_SOLE: &str =
+    "UPDATE mws_root SET root = CAST(?2 AS INTEGER) WHERE session = CAST(?1 AS INTEGER)";
+
+const MOVE_ROOT: &str = "UPDATE mws_root SET root = CAST(?3 AS INTEGER) WHERE session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= mws_root.slot * CAST(?2 AS INTEGER) AND g.id < (mws_root.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), mws_root.slot * CAST(?2 AS INTEGER)) = mws_root.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Statements {
+    chunked: &'static str,
+    gate: &'static str,
+    head: &'static str,
+    live: &'static str,
+    put_template: &'static str,
+    sole_gate: &'static str,
+    sole_spill: &'static str,
+    spill: &'static str,
+    spilled: &'static str,
+    template: &'static str,
+    per_byte: u64,
+}
+
+pub(crate) const HEX: Statements = Statements {
+    chunked: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.chunks) FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id = m.slot * CAST(?2 AS INTEGER) + j.value AND g.chunks IS NOT NULL ORDER BY g.id",
+    gate: "INSERT INTO mws_gate (id, body, chunks) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), unhex(?4), nullif(unhex(?5), x'') FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1 RETURNING CAST(id AS TEXT)",
+    head: "SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT hex(substr(g.body, CAST(?3 AS INTEGER))) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)",
+    live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
+    put_template: "INSERT INTO mws_template (digest, body) VALUES (unhex(?1), unhex(?2)) ON CONFLICT (digest) DO NOTHING",
+    sole_gate: "INSERT INTO mws_gate (id, body, chunks) VALUES (CAST(?1 AS INTEGER), unhex(?2), nullif(unhex(?3), x''))",
+    sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), unhex(?3))",
+    spill: "INSERT INTO mws_spill (gate, piece, body) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), unhex(?5) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1",
+    spilled: "SELECT CAST(s.gate - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(s.body) FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_spill s WHERE m.session = CAST(?1 AS INTEGER) AND s.gate = m.slot * CAST(?2 AS INTEGER) + j.value ORDER BY s.gate, s.piece",
+    template: "SELECT hex(body) FROM mws_template WHERE digest = unhex(?1)",
+    per_byte: HEX_DIGITS,
+};
+
+pub(crate) const RAW: Statements = Statements {
+    chunked: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.chunks FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id = m.slot * CAST(?2 AS INTEGER) + j.value AND g.chunks IS NOT NULL ORDER BY g.id",
+    gate: "INSERT INTO mws_gate (id, body, chunks) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), ?4, nullif(?5, x'') FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1 RETURNING CAST(id AS TEXT)",
+    head: "SELECT CAST(m.root AS TEXT), CAST(coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1) - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), (SELECT substr(g.body, CAST(?3 AS INTEGER)) FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.id, CAST(m.slot AS TEXT) FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)",
+    live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
+    put_template: "INSERT INTO mws_template (digest, body) VALUES (?1, ?2) ON CONFLICT (digest) DO NOTHING",
+    sole_gate: "INSERT INTO mws_gate (id, body, chunks) VALUES (CAST(?1 AS INTEGER), ?2, nullif(?3, x''))",
+    sole_spill: "INSERT INTO mws_spill (gate, piece, body) VALUES (CAST(?1 AS INTEGER), CAST(?2 AS INTEGER), ?3)",
+    spill: "INSERT INTO mws_spill (gate, piece, body) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), CAST(?4 AS INTEGER), ?5 FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1",
+    spilled: "SELECT CAST(s.gate - m.slot * CAST(?2 AS INTEGER) AS TEXT), s.body FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_spill s WHERE m.session = CAST(?1 AS INTEGER) AND s.gate = m.slot * CAST(?2 AS INTEGER) + j.value ORDER BY s.gate, s.piece",
+    template: "SELECT body FROM mws_template WHERE digest = ?1",
+    per_byte: 1,
+};
+
+const SEQ_BITS: u32 = u32::BITS;
+
+const SPAN: i64 = 1 << SEQ_BITS;
+
+const EPOCH: u64 = 1;
+
+const HEX_DIGITS: u64 = 2;
+
+const TAIL: i64 = -(CHECK_BYTES as i64);
+
+pub(crate) fn int(columns: &[Option<&[u8]>], at: usize) -> Result<i64, StoreError> {
+    std::str::from_utf8(present(columns, at)?)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| invalid(format!("a mws row's column {at} is not an integer")))
+}
+
+pub(crate) fn blob<'c>(
+    rows: Rows,
+    columns: &[Option<&'c [u8]>],
+    at: usize,
+) -> Result<Cow<'c, [u8]>, StoreError> {
+    let bytes = present(columns, at)?;
+    match rows {
+        Rows::Text => unhex(bytes).map(Cow::Owned),
+        Rows::Binary => Ok(Cow::Borrowed(bytes)),
+    }
+}
+
+const fn statements(rows: Rows) -> &'static Statements {
+    match rows {
+        Rows::Text => &HEX,
+        Rows::Binary => &RAW,
+    }
+}
+
+fn digits(value: i64) -> u64 {
+    value.to_string().len() as u64
+}
+
+struct Row {
+    root: u64,
+    last: u64,
+    check: Option<u64>,
+    id: String,
+    slot: i64,
+}
+
+impl Row {
+    fn read(rows: Rows, columns: &[Option<&[u8]>]) -> Result<Self, StoreError> {
+        let check = match columns.get(2).copied().flatten() {
+            Some(_) => check(&blob(rows, columns, 2)?),
+            None => None,
+        };
+        Ok(Self {
+            root: unsigned(int(columns, 0)?),
+            last: unsigned(int(columns, 1)?),
+            check,
+            id: std::str::from_utf8(present(columns, 3)?)
+                .map_err(|_| invalid("a session id is not UTF-8"))?
+                .to_owned(),
+            slot: int(columns, 4)?,
+        })
+    }
+
+    const fn head(&self) -> Head {
+        Head {
+            epoch: EPOCH,
+            last: self.last,
+            root: self.root,
+        }
+    }
+}
+
+impl<H: Sql + ?Sized> SqlGates<H> {
+    async fn batch(
+        &self,
+        access: SqlAccess,
+        operation: &'static str,
+        statements: &[SqlQuery<'_>],
+        sink: &mut dyn SqlSink,
+    ) -> Result<(), StoreError> {
+        self.host
+            .stream(access, Settle::Durable, operation, statements, sink)
+            .await
+    }
+
+    async fn row(
+        &self,
+        access: SqlAccess,
+        operation: &'static str,
+        statements: &[SqlQuery<'_>],
+    ) -> Result<Option<Row>, StoreError> {
+        let head = statements.len() - 1;
+        let mut read = None;
+        let mut sink = |statement: usize, columns: &[Option<&[u8]>]| {
+            if statement != head {
+                return Ok(());
+            }
+            if read.is_some() {
+                return Err(invalid(format!("{operation} answered more than one head")));
+            }
+            read = Some(Row::read(self.sqlite_rows(), columns)?);
+            Ok(())
+        };
+        self.batch(access, operation, statements, &mut sink).await?;
+        Ok(read)
+    }
+
+    fn head_query(&self, session: &Session) -> SqlQuery<'static> {
+        SqlQuery {
+            sql: statements(self.sqlite_rows()).head,
+            params: vec![
+                SqlParam::Int(signed(session.key())),
+                SqlParam::Int(SPAN),
+                SqlParam::Int(TAIL),
+            ],
+        }
+    }
+
+    fn owned(session: &Session, row: Row) -> Result<Row, StoreError> {
+        if row.id == session.id() {
+            return Ok(row);
+        }
+        Err(StoreError::NotCommitted(format!(
+            "session {} shares its key with another session",
+            session.id()
+        )))
+    }
+
+    pub(crate) async fn claim_sqlite(&self, session: &Session) -> Result<Head, StoreError> {
+        let statements = [
+            SqlQuery {
+                sql: ENROL,
+                params: vec![
+                    SqlParam::Int(signed(session.key())),
+                    SqlParam::Text(session.id()),
+                ],
+            },
+            self.head_query(session),
+        ];
+        let row = self
+            .row(SqlAccess::Write, "mws_claim", &statements)
+            .await?
+            .ok_or_else(|| invalid("mws_claim answered no head"))?;
+        let row = Self::owned(session, row)?;
+        if self.sole_writer() {
+            self.slots.insert(session.key(), row.slot);
+        }
+        Ok(row.head())
+    }
+
+    pub(crate) async fn tip_sqlite(&self, session: &Session) -> Result<Option<Tip>, StoreError> {
+        let Some(row) = self
+            .row(SqlAccess::Read, "mws_tip", &[self.head_query(session)])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let row = Self::owned(session, row)?;
+        let check = if row.last > 0 { row.check } else { None };
+        Ok(Some(Tip {
+            head: row.head(),
+            check,
+        }))
+    }
+
+    async fn fenced_sqlite(&self, session: &Session) -> GateError {
+        match self.tip_sqlite(session).await {
+            Ok(Some(tip)) => GateError::Fenced { head: tip.head },
+            Ok(None) => GateError::Backend(StoreError::NotCommitted(
+                "the session was never claimed".to_owned(),
+            )),
+            Err(error) => GateError::Backend(error),
+        }
+    }
+
+    pub(crate) async fn append_sqlite(
+        &self,
+        session: &Session,
+        head: Head,
+        gate: &Encoded,
+    ) -> Result<Head, GateError> {
+        let seq = gate.header.seq;
+        if gate.header.epoch != head.epoch || seq != head.next() {
+            return Err(self.fenced_sqlite(session).await);
+        }
+        let at = i64::try_from(seq)
+            .ok()
+            .filter(|&at| at < SPAN)
+            .ok_or_else(|| {
+                GateError::Backend(invalid(format!(
+                    "gate {seq} is past the {SEQ_BITS}-bit sequence of the SQLite layout"
+                )))
+            })?;
+        let key = signed(session.key());
+        let sole = if self.sole_writer() {
+            let slot = self.slots.get(&session.key()).ok_or_else(|| {
+                GateError::Backend(StoreError::NotCommitted(
+                    "a sole writer appends only to a session it claimed".to_owned(),
+                ))
+            })?;
+            Some(slot * SPAN + at)
+        } else {
+            None
+        };
+        let packed = pack_chunks(&gate.chunks);
+        let fixed = digits(key) + digits(SPAN) + digits(at);
+        let limit = self.host.row_bytes_max();
+        let rows = self.sqlite_rows();
+        let sql = statements(rows);
+        let bound = |bytes: usize| fixed + sql.per_byte * bytes as u64;
+        let whole = bound(gate.bytes.len() + packed.len());
+        let spilled = limit.is_some_and(|limit| whole > limit);
+        if let Some(limit) = limit
+            && bound(gate.bytes.len()) > limit
+        {
+            return Err(GateError::Backend(invalid(format!(
+                "gate {seq} of {} bytes exceeds the host's {limit}-byte row limit",
+                gate.bytes.len()
+            ))));
+        }
+        let pieces: Vec<&[u8]> = match limit {
+            Some(limit) if spilled => {
+                let room = limit
+                    .checked_sub(fixed + digits(i64::try_from(packed.len()).unwrap_or(i64::MAX)))
+                    .map(|room| room / sql.per_byte)
+                    .and_then(|room| usize::try_from(room).ok())
+                    .filter(|&room| room > 0)
+                    .ok_or_else(|| {
+                        GateError::Backend(invalid(format!(
+                            "the host's {limit}-byte row limit leaves no room for a chunk piece"
+                        )))
+                    })?;
+                packed.chunks(room).collect()
+            }
+            _ => Vec::new(),
+        };
+        let piece_numbers: Vec<i64> = (0..pieces.len())
+            .map(|piece| i64::try_from(piece).unwrap_or(i64::MAX))
+            .collect();
+        let mut statements = Vec::with_capacity(pieces.len() + 2);
+        if gate.header.kind == Kind::Compaction {
+            statements.push(match sole {
+                Some(_) => SqlQuery {
+                    sql: MOVE_ROOT_SOLE,
+                    params: vec![SqlParam::Int(key), SqlParam::Int(at)],
+                },
+                None => SqlQuery {
+                    sql: MOVE_ROOT,
+                    params: vec![SqlParam::Int(key), SqlParam::Int(SPAN), SqlParam::Int(at)],
+                },
+            });
+        }
+        for (piece, number) in pieces.iter().zip(&piece_numbers) {
+            statements.push(match sole {
+                Some(id) => SqlQuery {
+                    sql: sql.sole_spill,
+                    params: vec![
+                        SqlParam::Int(id),
+                        SqlParam::Int(*number),
+                        SqlParam::Bytes(piece),
+                    ],
+                },
+                None => SqlQuery {
+                    sql: sql.spill,
+                    params: vec![
+                        SqlParam::Int(key),
+                        SqlParam::Int(SPAN),
+                        SqlParam::Int(at),
+                        SqlParam::Int(*number),
+                        SqlParam::Bytes(piece),
+                    ],
+                },
+            });
+        }
+        let inline: &[u8] = if spilled { &[] } else { &packed };
+        statements.push(match sole {
+            Some(id) => SqlQuery {
+                sql: sql.sole_gate,
+                params: vec![
+                    SqlParam::Int(id),
+                    SqlParam::Bytes(&gate.bytes),
+                    SqlParam::Bytes(inline),
+                ],
+            },
+            None => SqlQuery {
+                sql: sql.gate,
+                params: vec![
+                    SqlParam::Int(key),
+                    SqlParam::Int(SPAN),
+                    SqlParam::Int(at),
+                    SqlParam::Bytes(&gate.bytes),
+                    SqlParam::Bytes(inline),
+                ],
+            },
+        });
+        let last = statements.len() - 1;
+        let mut landed = 0_u64;
+        let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
+            if statement == last {
+                landed += 1;
+            }
+            Ok(())
+        };
+        match self
+            .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
+            .await
+        {
+            Ok(()) => {}
+            Err(StoreError::Unadmitted { .. } | StoreError::Queued { .. }) => {
+                return Err(GateError::Backend(StoreError::NotCommitted(
+                    "the gate was never sent".to_owned(),
+                )));
+            }
+            Err(_) => return Err(GateError::Uncertain),
+        }
+        match (sole, landed) {
+            (Some(_), _) | (None, 1) => Ok(head.after(gate.header.kind, seq)),
+            (None, 0) => {
+                let tip = self
+                    .tip_sqlite(session)
+                    .await
+                    .map_err(|_| GateError::Uncertain)?
+                    .ok_or_else(|| {
+                        GateError::Backend(StoreError::NotCommitted(
+                            "the session was never claimed".to_owned(),
+                        ))
+                    })?;
+                match resolve(gate, head, tip) {
+                    Resolution::Committed(head) => Ok(head),
+                    Resolution::Retry | Resolution::Fenced(_) => {
+                        Err(GateError::Fenced { head: tip.head })
+                    }
+                }
+            }
+            (None, landed) => Err(GateError::Backend(invalid(format!(
+                "gate {seq} landed {landed} gate rows"
+            )))),
+        }
+    }
+
+    pub(crate) async fn live_sqlite(
+        &self,
+        session: &Session,
+        sink: &mut dyn LiveSink,
+    ) -> Result<Head, StoreError> {
+        let key = signed(session.key());
+        let rows = self.sqlite_rows();
+        let statements = [
+            self.head_query(session),
+            SqlQuery {
+                sql: self::statements(rows).live,
+                params: vec![SqlParam::Int(key), SqlParam::Int(SPAN)],
+            },
+        ];
+        let mut read: Option<(Head, u64)> = None;
+        let mut failed = None;
+        let mut rows = |statement: usize, columns: &[Option<&[u8]>]| {
+            if statement == 0 {
+                let row = Self::owned(session, Row::read(rows, columns)?)?;
+                let head = row.head();
+                sink.head(head)?;
+                read = Some((head, head.first()));
+                return Ok(());
+            }
+            let Some((_, expected)) = read.as_mut() else {
+                failed = Some(invalid("the live gates arrived before the head"));
+                return Ok(());
+            };
+            let seq = unsigned(int(columns, 0)?);
+            if seq != *expected {
+                return Err(invalid(format!(
+                    "the live gates skip from {expected} to {seq}"
+                )));
+            }
+            sink.gate(seq, &blob(rows, columns, 1)?)?;
+            *expected += 1;
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_live", &statements, &mut rows)
+            .await?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        let Some((head, expected)) = read else {
+            return Err(StoreError::NotCommitted(
+                "the session was never claimed".to_owned(),
+            ));
+        };
+        if expected != head.last + 1 && head.last > 0 {
+            return Err(invalid(format!(
+                "the live gates end at {} below the head's {}",
+                expected - 1,
+                head.last
+            )));
+        }
+        Ok(head)
+    }
+
+    pub(crate) async fn chunks_sqlite(
+        &self,
+        session: &Session,
+        keys: &[ChunkKey],
+        sink: &mut dyn ChunkSink,
+    ) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut seqs: Vec<u64> = keys.iter().map(|chunk| chunk.seq).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        let mut list = String::from("[");
+        for (at, seq) in seqs.iter().enumerate() {
+            if at > 0 {
+                list.push(',');
+            }
+            list.push_str(&seq.to_string());
+        }
+        list.push(']');
+        let key = signed(session.key());
+        let rows = self.sqlite_rows();
+        let sql = statements(rows);
+        let statements = [
+            SqlQuery {
+                sql: sql.chunked,
+                params: vec![
+                    SqlParam::Int(key),
+                    SqlParam::Int(SPAN),
+                    SqlParam::Text(&list),
+                ],
+            },
+            SqlQuery {
+                sql: sql.spilled,
+                params: vec![
+                    SqlParam::Int(key),
+                    SqlParam::Int(SPAN),
+                    SqlParam::Text(&list),
+                ],
+            },
+        ];
+        let mut packed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut rows = |_: usize, columns: &[Option<&[u8]>]| {
+            let seq = unsigned(int(columns, 0)?);
+            packed
+                .entry(seq)
+                .or_default()
+                .extend_from_slice(&blob(rows, columns, 1)?);
+            Ok(())
+        };
+        self.batch(SqlAccess::Read, "mws_chunks", &statements, &mut rows)
+            .await?;
+        let mut framed: BTreeMap<u64, Vec<(Hash, &[u8])>> = BTreeMap::new();
+        for (seq, bytes) in &packed {
+            framed.insert(
+                *seq,
+                unpack_chunks(bytes).map_err(|error| invalid(error.to_string()))?,
+            );
+        }
+        for chunk in keys {
+            let (hash, body) = framed
+                .get(&chunk.seq)
+                .and_then(|frames| frames.get(usize::try_from(chunk.ord).ok()?))
+                .ok_or_else(|| StoreError::NotCommitted("a chunk row is missing".to_owned()))?;
+            if *hash != chunk.hash {
+                return Err(invalid("a chunk row holds another hash"));
+            }
+            sink.chunk(*chunk, body)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn template_sqlite(
+        &self,
+        digest: &Hash,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let rows = self.sqlite_rows();
+        let mut body = None;
+        let mut sink = |_: usize, columns: &[Option<&[u8]>]| {
+            if body.is_some() {
+                return Err(invalid("mws_template answered more than one row"));
+            }
+            body = Some(blob(rows, columns, 0)?.into_owned());
+            Ok(())
+        };
+        let statements = [SqlQuery {
+            sql: statements(rows).template,
+            params: vec![SqlParam::Bytes(digest)],
+        }];
+        self.batch(SqlAccess::Read, "mws_template", &statements, &mut sink)
+            .await?;
+        Ok(body)
+    }
+
+    pub(crate) async fn put_template_sqlite(
+        &self,
+        digest: &Hash,
+        body: &[u8],
+    ) -> Result<(), StoreError> {
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        let statements = [SqlQuery {
+            sql: statements(self.sqlite_rows()).put_template,
+            params: vec![SqlParam::Bytes(digest), SqlParam::Bytes(body)],
+        }];
+        self.batch(SqlAccess::Write, "mws_put_template", &statements, &mut sink)
+            .await
+    }
+}

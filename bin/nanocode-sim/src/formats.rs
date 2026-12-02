@@ -1,4 +1,5 @@
 mod durable;
+mod golden;
 mod previous;
 mod sealhead;
 
@@ -74,10 +75,13 @@ pub enum FormatsMutation {
     ProbeReadsPartitions,
     PartitionsInline,
     LinkerFlushesLines,
+    StateFormatForgotten,
+    MigrationReordered,
+    CodeCallsDropped,
 }
 
 impl FormatsMutation {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 24] = [
         Self::None,
         Self::WritesUnreleasedFormat,
         Self::StateFormatUnreleasedDefault,
@@ -99,6 +103,9 @@ impl FormatsMutation {
         Self::ProbeReadsPartitions,
         Self::PartitionsInline,
         Self::LinkerFlushesLines,
+        Self::StateFormatForgotten,
+        Self::MigrationReordered,
+        Self::CodeCallsDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -130,6 +137,9 @@ impl FormatsMutation {
             Self::ProbeReadsPartitions => "probe_reads_partitions",
             Self::PartitionsInline => "partitions_inline",
             Self::LinkerFlushesLines => "linker_flushes_lines",
+            Self::StateFormatForgotten => "state_format_forgotten",
+            Self::MigrationReordered => "migration_reordered",
+            Self::CodeCallsDropped => "code_calls_dropped",
         }
     }
 
@@ -156,7 +166,10 @@ impl FormatsMutation {
             | Self::ConversionOneWrite
             | Self::NodeListsLeaves
             | Self::ProbeReadsPartitions
-            | Self::PartitionsInline => Rule::None,
+            | Self::PartitionsInline
+            | Self::StateFormatForgotten
+            | Self::MigrationReordered
+            | Self::CodeCallsDropped => Rule::None,
             Self::WritesUnreleasedFormat => Rule::WritesUnreleasedFormat,
             Self::OptInIgnored => Rule::OptInIgnored,
             Self::UnwrittenLayoutAccepted => Rule::UnwrittenLayoutAccepted,
@@ -189,7 +202,10 @@ impl FormatsMutation {
             | Self::NodeListsLeaves
             | Self::ProbeReadsPartitions
             | Self::PartitionsInline
-            | Self::LinkerFlushesLines => Gate::Deployed,
+            | Self::LinkerFlushesLines
+            | Self::StateFormatForgotten
+            | Self::MigrationReordered
+            | Self::CodeCallsDropped => Gate::Deployed,
         }
     }
 
@@ -204,7 +220,8 @@ impl FormatsMutation {
             | Self::SealUnverified
             | Self::PartsSnapshotted
             | Self::ClaudeFormatUnreleasedDefault
-            | Self::LinkerFlushesLines => durability_sim::Mutation::None,
+            | Self::LinkerFlushesLines
+            | Self::CodeCallsDropped => durability_sim::Mutation::None,
             Self::StateFormatUnreleasedDefault => {
                 durability_sim::Mutation::StateFormatUnreleasedDefault
             }
@@ -218,12 +235,15 @@ impl FormatsMutation {
             Self::NodeListsLeaves => durability_sim::Mutation::NodeListsLeaves,
             Self::ProbeReadsPartitions => durability_sim::Mutation::ProbeReadsPartitions,
             Self::PartitionsInline => durability_sim::Mutation::PartitionsInline,
+            Self::StateFormatForgotten => durability_sim::Mutation::StateFormatForgotten,
+            Self::MigrationReordered => durability_sim::Mutation::MigrationReordered,
         }
     }
 
     const fn claude(self) -> claude_sim::Mutation {
         match self {
             Self::ClaudeFormatUnreleasedDefault => claude_sim::Mutation::FormatUnreleasedDefault,
+            Self::CodeCallsDropped => claude_sim::Mutation::CodeCallsDropped,
             _ => claude_sim::Mutation::None,
         }
     }
@@ -246,6 +266,8 @@ pub struct FormatsStats {
     pub paced_write_bytes: u64,
     pub paced_converted_bytes: u64,
     pub paced_round_trips: u64,
+    pub golden_fixtures: u64,
+    pub golden_bytes: u64,
 }
 
 impl FormatsStats {
@@ -255,6 +277,8 @@ impl FormatsStats {
         self.written_rows += other.written_rows;
         self.stamped_rows += other.stamped_rows;
         self.refusals += other.refusals;
+        self.golden_fixtures += other.golden_fixtures;
+        self.golden_bytes += other.golden_bytes;
         self.durable_operations += other.durable_operations;
         self.durable_pages += other.durable_pages;
         if other.paged_head_bytes > self.paged_head_bytes {
@@ -928,6 +952,7 @@ fn outcome(seed: u64, mutation: FormatsMutation) -> Outcome {
         .and_then(|()| claude_state(&root))
         .and_then(|()| defaults_gate(&root, mutation.gate()))
         .and_then(|()| corpus(&root, &mut stats))
+        .and_then(|()| golden::check(&root, &mut stats))
         .and_then(|()| block_on(seeded(&mut rng, &mut stats)))
         .and_then(|digest| durable_state(&mut rng, &mut stats).map(|()| digest))
         .and_then(|digest| block_on(response_parts(&mut rng, &mut stats)).map(|()| digest))
@@ -1059,9 +1084,10 @@ async fn logs() -> Result<Vec<(u64, Vec<(u64, String)>)>, String> {
 
 async fn generate(root: &Path) -> Result<usize, String> {
     let logs = logs().await?;
+    let time = crate::executor::Clock::new();
+    let mut written = crate::host::entered(0, &time, || golden::generate(root))?;
     let directory = root.join(CORPUS);
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let mut written = 0;
     for (format, _) in Formats::all() {
         let digest = tidy_formats::digest(root, format).map_err(|error| error.to_string())?;
         for (index, (seed, rows)) in logs.iter().enumerate() {

@@ -417,8 +417,16 @@ impl ShellSessions {
                 .secrets
                 .as_ref()
                 .map_or_else(Vec::new, |secrets| secrets());
+            let overrides: Vec<_> = command
+                .session
+                .as_ref()
+                .map(SessionEnvironment::os_variables)
+                .unwrap_or_default()
+                .into_iter()
+                .chain(self.environment.iter().cloned())
+                .collect();
             let (mut environment, secrets) =
-                process::sanitized_environment(&self.environment, &host_secrets);
+                process::sanitized_environment(&overrides, &host_secrets);
             let login = command.login.unwrap_or(true);
             let yield_time = duration_ms(
                 command.yield_time_ms,
@@ -688,16 +696,21 @@ impl ShellSessions {
         caller: Option<String>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'call>> {
         Box::pin(async move {
-            let Some(session) = self.sessions.get(session_id) else {
-                return;
-            };
-            if self.per_caller && session.launch.caller != caller {
-                return;
-            }
-            if self.sessions.remove(session_id).is_some() {
-                session.terminate().await;
-            }
+            self.terminate_with_outcome(session_id, caller).await;
         })
+    }
+
+    pub async fn terminate_with_outcome(&self, session_id: i64, caller: Option<String>) -> bool {
+        let Some(session) = self.sessions.get(session_id) else {
+            return false;
+        };
+        if self.per_caller && session.launch.caller != caller {
+            return false;
+        }
+        match self.sessions.remove(session_id) {
+            Some(session) => session.terminate().await,
+            None => false,
+        }
     }
 
     fn forget(&self, session_id: i64) {
@@ -882,29 +895,40 @@ impl Session {
         )
     }
 
-    async fn terminate(&self) {
-        if let Err(error) = self.process_group.terminate().await {
-            nanocode_trace::warn!(
-                shell.session.id = self.id,
-                %error,
-                "failed to terminate shell process group"
-            );
-        }
-        let _ = self.owner.run(|state| Box::pin(state.close())).await;
+    async fn terminate(&self) -> bool {
+        let signaled = self
+            .process_group
+            .terminate()
+            .await
+            .unwrap_or_else(|error| {
+                nanocode_trace::warn!(
+                    shell.session.id = self.id,
+                    %error,
+                    "failed to terminate shell process group"
+                );
+                false
+            });
+        let killed = self.owner.run(|state| Box::pin(state.close())).await;
+        signaled && killed.unwrap_or(false)
     }
 }
 
 impl SessionState {
-    async fn close(&mut self) {
+    async fn close(&mut self) -> bool {
         self.stdin.take();
-        if let Err(error) = self.child.wait().await {
-            nanocode_trace::warn!(
-                shell.session.id = self.id,
-                %error,
-                "failed to reap terminated shell process"
-            );
-        }
+        let killed = self.child.completion().await.map_or_else(
+            |error| {
+                nanocode_trace::warn!(
+                    shell.session.id = self.id,
+                    %error,
+                    "failed to reap terminated shell process"
+                );
+                false
+            },
+            process::Completion::killed,
+        );
         self.finish_drains().await;
+        killed
     }
 
     async fn write(&mut self, chars: &str) -> std::io::Result<()> {

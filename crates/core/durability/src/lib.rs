@@ -10,22 +10,26 @@ mod sql;
 mod staged;
 mod state;
 mod store;
+mod text;
 
 pub use blob::{BlobKey, BlobStore, BlobUrl, SharedBlobStore, base64_data_url, get_blob};
 pub use fact::{
-    Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest, Divergence, DurableFold,
-    EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind, Intent, IntentTarget,
-    Marker, ModelOut, Outcome, OwnedFact, Seen, Snapshot, Start, StoredFact, TurnStatus,
-    VALUE_INLINE_BYTES, Value, Values, referenced,
+    AgentMessageInput, Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest,
+    Divergence, DurableFold, EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind,
+    Intent, IntentTarget, Marker, ModelOut, Outcome, OwnedFact, Seen, Snapshot, Start, StoredFact,
+    TurnStatus, VALUE_INLINE_BYTES, Value, Values, referenced,
 };
-pub use fact_log::{Append, FactLog, FactLogs, Opening, Replay, commit_fact, fold_facts};
+pub use fact_log::{
+    Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
+};
 pub use kv::{KeyValue, KeyValueStore, Versioned};
 pub use payload::EncodedPayload;
+pub use text::Text;
 pub use row::{COLD_TAIL_ROWS, Examined, PageCodec, RowStore, Tail};
 pub use migrated::Migrated;
 pub use sql::{
-    Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlRow,
-    SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
+    Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,
+    Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format,
     migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};

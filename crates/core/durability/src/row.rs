@@ -919,6 +919,11 @@ impl<H: Sql + ?Sized> RowStore<H> {
 
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
 
+    pub const SCHEMA: crate::Schema = crate::Schema {
+        component: PLAIN.component,
+        migrations: &MIGRATIONS,
+    };
+
     pub fn in_schema(mut self, schema: &str) -> Result<Self, StoreError> {
         let mut letters = schema.chars();
         if !letters
@@ -1830,7 +1835,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
         let records = || {
             fresh
                 .clone()
-                .map(|record| (record.key.as_str().into(), Arc::clone(&record.value)))
+                .map(|record| (record.key.as_str().into(), record.value.clone().into_arc()))
                 .collect()
         };
         Some(match &planned.shape {
@@ -1856,7 +1861,7 @@ impl<H: Sql + ?Sized> RowStore<H> {
                     records: fresh
                         .zip(&row.listed)
                         .map(|(record, shared)| {
-                            (record.key.as_str().into(), Arc::clone(&record.value), *shared)
+                            (record.key.as_str().into(), record.value.clone().into_arc(), *shared)
                         })
                         .collect(),
                 }

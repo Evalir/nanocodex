@@ -110,6 +110,16 @@ impl Text {
             Self::Record(record) => &record[1..],
         }
     }
+
+    fn chunk(&self, range: std::ops::Range<usize>) -> crate::Text {
+        if crate::sim::chunks_copied() {
+            return self.json()[range].into();
+        }
+        match self {
+            Self::Json(json) => crate::Text::slice(json, range),
+            Self::Record(record) => crate::Text::slice(record, range.start + 1..range.end + 1),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -541,20 +551,22 @@ impl EncodedPayload {
             };
             records.push(crate::StoreRecord {
                 key: self.key().to_owned(),
-                value,
+                value: value.into(),
             });
             return;
         }
         let layout = Layout::of(content.json());
-        let content = content.json();
         let mut offset = 0;
         for (index, &end) in layout.ends.iter().enumerate() {
             let key = chunk_key(layout.hash(index));
             if !known(&key) {
-                records.push(crate::StoreRecord {
-                    key,
-                    value: content[offset..end].into(),
-                });
+                let value = content.chunk(offset..end);
+                assert_eq!(
+                    value.len(),
+                    end - offset,
+                    "a staged chunk holds its layout's bytes"
+                );
+                records.push(crate::StoreRecord { key, value });
             }
             offset = end;
         }

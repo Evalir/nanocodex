@@ -62,9 +62,12 @@ const DECLARED: [Declared; 3] = [
     },
     Declared {
         name: "antigravity_state",
-        source: "crates/backends/antigravity/src/durability.rs",
-        declaration: "pub const FORMAT: &str = ",
-        released: &[("antigravity.v1", "build-3274348")],
+        source: "crates/backends/antigravity/src/pages.rs",
+        declaration: "pub(crate) const PAGED: &str = ",
+        released: &[
+            ("antigravity.v1", "build-3274348"),
+            ("antigravity.v2", "build-db12e71"),
+        ],
     },
 ];
 
@@ -185,6 +188,20 @@ fn readers(root: &Path, text: &mut String) -> std::io::Result<()> {
         text.push_str(&format!(
             "{} {format} {}\n",
             nanocode::claude::formats::FAMILY,
+            state(release)
+        ));
+    }
+    for (format, release) in nanocode_gatelog::formats::releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::FAMILY,
+            state(release)
+        ));
+    }
+    for (format, release) in nanocode_gatelog::formats::shard_releases() {
+        text.push_str(&format!(
+            "{} {format} {}\n",
+            nanocode_gatelog::formats::SHARD_FAMILY,
             state(release)
         ));
     }

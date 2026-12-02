@@ -1,0 +1,90 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use nanocode_workspace_fs::Digest;
+
+use crate::effects::Workspace;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mutation {
+    None,
+    ReplyBeforeGate,
+    RedispatchOnResume,
+    RecoverSkipped,
+    CompactionIgnored,
+    ViewInline,
+    ViewCurrent,
+    ViewUnverified,
+    RootsIgnored,
+    RootsKept,
+    SeenIgnored,
+    CompactionFlushed,
+    SeenUnaged,
+    AckSkipped,
+    RebuildUnbased,
+    CompactionBuffered,
+}
+
+impl Mutation {
+    pub const ALL: [Self; 16] = [
+        Self::None,
+        Self::ReplyBeforeGate,
+        Self::RedispatchOnResume,
+        Self::RecoverSkipped,
+        Self::CompactionIgnored,
+        Self::ViewInline,
+        Self::ViewCurrent,
+        Self::ViewUnverified,
+        Self::RootsIgnored,
+        Self::RootsKept,
+        Self::SeenIgnored,
+        Self::CompactionFlushed,
+        Self::SeenUnaged,
+        Self::AckSkipped,
+        Self::RebuildUnbased,
+        Self::CompactionBuffered,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReplyBeforeGate => "runtime_reply_before_gate",
+            Self::RedispatchOnResume => "runtime_redispatch_on_resume",
+            Self::RecoverSkipped => "runtime_recover_skipped",
+            Self::CompactionIgnored => "runtime_compaction_ignored",
+            Self::ViewInline => "workspace_view_inline",
+            Self::ViewCurrent => "workspace_view_current",
+            Self::ViewUnverified => "workspace_view_unverified",
+            Self::RootsIgnored => "workspace_roots_ignored",
+            Self::RootsKept => "workspace_roots_kept",
+            Self::SeenIgnored => "gates_seen_ignored",
+            Self::CompactionFlushed => "runtime_compaction_flushed",
+            Self::SeenUnaged => "runtime_seen_unaged",
+            Self::AckSkipped => "runtime_ack_skipped",
+            Self::RebuildUnbased => "gates_rebuild_unbased",
+            Self::CompactionBuffered => "gates_compaction_buffered",
+        }
+    }
+}
+
+static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
+
+pub fn mutate(mutation: Mutation) {
+    MUTATION.store(mutation as u8, Ordering::SeqCst);
+}
+
+pub fn mutated(mutation: Mutation) -> bool {
+    MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub(crate) fn viewed(workspace: &dyn Workspace, path: &str, digest: Digest) -> Digest {
+    if mutated(Mutation::ViewCurrent) {
+        workspace
+            .manifest()
+            .get(path)
+            .and_then(nanocode_workspace_fs::Entry::digest)
+            .unwrap_or(digest)
+    } else {
+        digest
+    }
+}

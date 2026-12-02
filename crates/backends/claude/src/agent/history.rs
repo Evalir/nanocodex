@@ -5,7 +5,9 @@ use crate::{
 use nanocode_durability::EncodedPayload;
 use nanocode_sync::SwapOption;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::{
+    collections::HashSet,
     ops::{Deref, DerefMut},
     sync::{
         Arc, LazyLock, OnceLock, Weak,
@@ -33,7 +35,7 @@ const WIRE_CLEARED: u8 = 32;
 const IMAGES_UNKNOWN: u32 = u32::MAX;
 
 enum Content {
-    Full(EncodedPayload),
+    Full(EncodedPayload, Option<Box<Stored>>),
     Paged {
         original: Arc<str>,
         cleared: EncodedPayload,
@@ -78,6 +80,7 @@ struct Stored {
     splices: Arc<[Splice]>,
     cleared: Option<MessageDigests>,
     paged: Option<Arc<str>>,
+    tool_uses: Arc<[String]>,
     loaded: Option<Arc<str>>,
 }
 
@@ -120,7 +123,7 @@ impl Stored {
 impl Content {
     const fn payload(&self) -> Option<&EncodedPayload> {
         match self {
-            Self::Full(record) => Some(record),
+            Self::Full(record, _) => Some(record),
             Self::Paged { cleared, .. } => Some(cleared),
             Self::Stored(_) => None,
         }
@@ -132,7 +135,7 @@ impl Content {
 
     const fn original(&self) -> Option<&Arc<str>> {
         match self {
-            Self::Full(_) | Self::Stored(_) => None,
+            Self::Full(..) | Self::Stored(_) => None,
             Self::Paged { original, .. } => Some(original),
         }
     }
@@ -140,7 +143,7 @@ impl Content {
     const fn stored(&self) -> Option<&Stored> {
         match self {
             Self::Stored(stored) => Some(stored),
-            Self::Full(_) | Self::Paged { .. } => None,
+            Self::Full(..) | Self::Paged { .. } => None,
         }
     }
 }
@@ -211,7 +214,7 @@ impl Entry {
     fn new(message: &Message, typed: Option<Arc<Message>>, record: Option<EncodedPayload>) -> Self {
         Self {
             typed: SwapOption::new(typed),
-            content: SwapOption::new(record.map(|record| Arc::new(Content::Full(record)))),
+            content: SwapOption::new(record.map(|record| Arc::new(Content::Full(record, None)))),
             cleared: SwapOption::empty(),
             results: OnceLock::new(),
             images: AtomicU32::new(IMAGES_UNKNOWN),
@@ -219,6 +222,81 @@ impl Entry {
             output: message.output_config.clone(),
             flags: AtomicU8::new(0),
         }
+    }
+
+    fn indexed(&self, record: &EncodedPayload, typed: &Message) -> Option<Stored> {
+        let owner = record.shared_json().ok()?;
+        let length = u32::try_from(owner.len()).ok()?;
+        let bulk = typed.role == Role::Assistant
+            || typed
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+        if !bulk || super::images::message_images(typed) > 0 {
+            return None;
+        }
+        self.flag(COMPANIONS_KNOWN, COMPANIONS, || {
+            super::has_result_companions(typed)
+        });
+        let results = self.results.get_or_init(|| {
+            typed
+                .content
+                .iter()
+                .enumerate()
+                .filter_map(|(block, content)| {
+                    super::clearing::result_tokens(content).map(|tokens| (block, tokens))
+                })
+                .collect()
+        });
+        let splices = result_splices(&owner, results)?;
+        assert_eq!(
+            splices.len(),
+            results.len(),
+            "an index splices every tool result"
+        );
+        if self.images.load(Ordering::Acquire) == IMAGES_UNKNOWN
+            && let Ok(images) = u32::try_from(super::images::message_images(typed))
+            && images != IMAGES_UNKNOWN
+        {
+            self.images.store(images, Ordering::Release);
+        }
+        let (cleared, paged) = match results.is_empty() {
+            true => (None, None),
+            false => {
+                let written = crate::spliced(&owner, &splices);
+                let pages = typed.role == Role::User
+                    && results.len() == typed.content.len()
+                    && typed
+                        .content
+                        .iter()
+                        .all(|block| matches!(block, ContentBlock::ToolResult { .. }));
+                (
+                    Some(MessageDigests::of(&written)),
+                    pages.then(|| Arc::from(written)),
+                )
+            }
+        };
+        Some(Stored {
+            key: Arc::from(record.key()),
+            length,
+            digests: MessageDigests::of(&owner),
+            layout: <Message as WireMessage>::layout(typed),
+            words: words(&owner),
+            turn_start: crate::is_user_turn_start(typed),
+            compacted: <Message as WireMessage>::compacted(typed),
+            splices,
+            cleared,
+            paged,
+            tool_uses: typed
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect(),
+            loaded: None,
+        })
     }
 
     fn content(&self) -> Option<Arc<Content>> {
@@ -277,7 +355,7 @@ impl Entry {
             }
             return;
         }
-        let Content::Full(record) = &*content else {
+        let Content::Full(record, _) = &*content else {
             return;
         };
         let Some(results) = self.results.get() else {
@@ -522,7 +600,7 @@ impl HistoryMessage {
             return Some(form);
         }
         let content = self.0.content()?;
-        let Content::Full(record) = &*content else {
+        let Content::Full(record, _) = &*content else {
             return None;
         };
         let owner = record.shared_json().ok()?;
@@ -610,7 +688,7 @@ impl HistoryMessage {
         }
         let held = self.0.content();
         match held.as_deref() {
-            Some(Content::Full(record)) => return Ok(record.clone()),
+            Some(Content::Full(record, _)) => return Ok(record.clone()),
             Some(Content::Paged { original, .. }) => return Ok(EncodedPayload::from_key(original)),
             Some(Content::Stored(stored)) => return Ok(EncodedPayload::from_key(&stored.key)),
             None => {}
@@ -619,7 +697,7 @@ impl HistoryMessage {
         let previous = self
             .0
             .content
-            .compare_and_swap(&held, Some(Arc::new(Content::Full(record.clone()))));
+            .compare_and_swap(&held, Some(Arc::new(Content::Full(record.clone(), None))));
         match previous.as_deref() {
             None => Ok(record),
             Some(_) => self.record(),
@@ -668,7 +746,7 @@ impl HistoryMessage {
         let Some(content) = self.0.content() else {
             return;
         };
-        let Content::Full(record) = &*content else {
+        let Content::Full(record, index) = &*content else {
             return;
         };
         let Ok(owner) = record.shared_json() else {
@@ -677,7 +755,8 @@ impl HistoryMessage {
         if RESIDENT.iter().any(|word| owner.contains(word)) {
             return;
         }
-        let Some(stored) = self.indexed(record) else {
+        let precomputed = index.as_deref().cloned();
+        let Some(stored) = precomputed.or_else(|| self.0.indexed(record, &self.0.typed())) else {
             return;
         };
         assert_eq!(
@@ -695,72 +774,8 @@ impl HistoryMessage {
             .compare_and_swap(&content, Some(Arc::new(Content::Stored(Box::new(stored)))));
     }
 
-    fn indexed(&self, record: &EncodedPayload) -> Option<Stored> {
-        let owner = record.shared_json().ok()?;
-        let length = u32::try_from(owner.len()).ok()?;
-        let typed = self.0.typed();
-        let bulk = typed.role == Role::Assistant
-            || typed
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
-        if !bulk || super::images::message_images(&typed) > 0 {
-            return None;
-        }
-        self.0.flag(COMPANIONS_KNOWN, COMPANIONS, || {
-            super::has_result_companions(&typed)
-        });
-        let results = self.0.results.get_or_init(|| {
-            typed
-                .content
-                .iter()
-                .enumerate()
-                .filter_map(|(block, content)| {
-                    super::clearing::result_tokens(content).map(|tokens| (block, tokens))
-                })
-                .collect()
-        });
-        let splices = result_splices(&owner, results)?;
-        assert_eq!(
-            splices.len(),
-            results.len(),
-            "an index splices every tool result"
-        );
-        if self.0.images.load(Ordering::Acquire) == IMAGES_UNKNOWN
-            && let Ok(images) = u32::try_from(super::images::message_images(&typed))
-            && images != IMAGES_UNKNOWN
-        {
-            self.0.images.store(images, Ordering::Release);
-        }
-        let (cleared, paged) = match results.is_empty() {
-            true => (None, None),
-            false => {
-                let written = crate::spliced(&owner, &splices);
-                let pages = typed.role == Role::User
-                    && results.len() == typed.content.len()
-                    && typed
-                        .content
-                        .iter()
-                        .all(|block| matches!(block, ContentBlock::ToolResult { .. }));
-                (
-                    Some(MessageDigests::of(&written)),
-                    pages.then(|| Arc::from(written)),
-                )
-            }
-        };
-        Some(Stored {
-            key: Arc::from(record.key()),
-            length,
-            digests: MessageDigests::of(&owner),
-            layout: <Message as WireMessage>::layout(&typed),
-            words: words(&owner),
-            turn_start: crate::is_user_turn_start(&typed),
-            compacted: <Message as WireMessage>::compacted(&typed),
-            splices,
-            cleared,
-            paged,
-            loaded: None,
-        })
+    pub(super) fn stored_tool_uses(&self) -> Option<Arc<[String]>> {
+        self.0.stored(|stored| Arc::clone(&stored.tool_uses))
     }
 
     pub(super) fn is_stored(&self) -> bool {
@@ -832,20 +847,40 @@ impl HistoryMessage {
         )
     }
 
+    pub(super) fn restored(
+        record: EncodedPayload,
+    ) -> std::result::Result<Self, nanocode_durability::Error> {
+        let message = serde_json::from_str::<Message>(record.json()?)
+            .map_err(nanocode_durability::Error::InvalidPayload)?;
+        Ok(Self::recorded(message, record))
+    }
+
     pub(super) fn recorded_view(
         mut message: Message,
         record: EncodedPayload,
-    ) -> (Self, MessageView<'static>) {
+        indexed: bool,
+    ) -> (Self, MessageView<'static>, Vec<Value>) {
         if crate::sim::mutated(crate::sim::Mutation::ResponseTypedKept) {
             let recorded = Self::recorded(message, record);
             let view = recorded.view();
-            return (recorded, view);
+            let inputs = tool_inputs(&view);
+            return (recorded, view, inputs);
         }
         assert!(
             record.json().is_ok(),
             "a recorded message keeps its owner bytes"
         );
         let entry = Entry::new(&message, None, Some(record));
+        if indexed
+            && !crate::sim::mutated(crate::sim::Mutation::ResponseIndexParsed)
+            && let Some(content) = entry.content()
+            && let Content::Full(record, None) = &*content
+            && let Some(stored) = entry.indexed(record, &message)
+        {
+            let indexed = Content::Full(record.clone(), Some(Box::new(stored)));
+            entry.content.store(Some(Arc::new(indexed)));
+        }
+        let mut inputs = Vec::new();
         for block in &mut message.content {
             match block {
                 ContentBlock::Thinking {
@@ -857,6 +892,13 @@ impl HistoryMessage {
                     drop(std::mem::take(signature));
                 }
                 ContentBlock::RedactedThinking { data, .. } => drop(std::mem::take(data)),
+                ContentBlock::ToolUse { input, .. } => inputs.push(
+                    if crate::sim::mutated(crate::sim::Mutation::ToolInputKept) {
+                        input.clone()
+                    } else {
+                        std::mem::take(input)
+                    },
+                ),
                 _ => {}
             }
         }
@@ -867,8 +909,19 @@ impl HistoryMessage {
         (
             Self(Arc::new(entry), wire_id()),
             MessageView::Shared(Arc::new(message)),
+            inputs,
         )
     }
+}
+
+pub(super) fn tool_inputs(view: &MessageView<'_>) -> Vec<Value> {
+    view.content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl From<Message> for HistoryMessage {
@@ -920,7 +973,7 @@ impl Serialize for HistoryMessage {
                     .map_err(serde::ser::Error::custom)?
                     .serialize(serializer)
             }
-            Content::Full(record) => match record.json() {
+            Content::Full(record, _) => match record.json() {
                 Ok(json) => serde_json::from_str::<&serde_json::value::RawValue>(json)
                     .map_err(serde::ser::Error::custom)?
                     .serialize(serializer),
@@ -1182,6 +1235,26 @@ impl AdmittedIds {
         self.epoch
     }
 
+    pub(super) fn listed(&self, messages: &[HistoryMessage]) -> Self {
+        let listed = messages
+            .iter()
+            .flat_map(tool_use_ids)
+            .collect::<HashSet<_>>();
+        let mut kept = Self::default();
+        kept.extend(
+            self.order
+                .iter()
+                .filter(|id| listed.contains(&***id))
+                .cloned(),
+        );
+        kept
+    }
+
+    pub(super) fn before(&self, end: usize) -> impl Iterator<Item = &Arc<str>> {
+        assert!(end <= self.order.len(), "a mark never passes the admitted ids");
+        (0..end).map(|at| &self.order[at])
+    }
+
     pub(super) fn since(&self, seen: usize) -> impl Iterator<Item = &Arc<str>> {
         (seen..self.order.len()).map(|at| &self.order[at])
     }
@@ -1235,6 +1308,24 @@ impl<'de> Deserialize<'de> for AdmittedIds {
     }
 }
 
+pub(super) fn tool_use_ids(message: &HistoryMessage) -> Vec<String> {
+    if message.role() != Role::Assistant || !message.mentions("tool_use") {
+        return Vec::new();
+    }
+    if let Some(ids) = message.stored_tool_uses() {
+        return ids.to_vec();
+    }
+    message
+        .view()
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
     let placeholder = |kind: &str| match kind {
         "image" => Some("[image]"),
@@ -1275,6 +1366,18 @@ pub(super) fn media_placeholders(messages: &mut [HistoryMessage]) {
             }
         }
     }
+}
+
+pub(super) fn strip_closed_thinking(messages: &mut Vec<HistoryMessage>) {
+    let Some(open) = messages.iter().rposition(|message| {
+        message.role() == Role::User
+            && message.any_block(|block| !matches!(block, ContentBlock::ToolResult { .. }))
+    }) else {
+        return;
+    };
+    let mut current = messages.split_off(open);
+    strip_thinking(messages);
+    messages.append(&mut current);
 }
 
 pub(super) fn strip_thinking(messages: &mut Vec<HistoryMessage>) {

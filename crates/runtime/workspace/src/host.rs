@@ -2,8 +2,8 @@ use std::{ffi::OsString, path::Path, sync::Arc, time::Duration};
 
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, ForegroundCommand, ForegroundExecutor,
-    ForegroundOutput, ProcessExecutors, ProcessFuture, ShellExecutor, WriteStdin,
-    effective_token_limit, redact_and_limit_in,
+    ForegroundOutput, ProcessExecutors, ProcessFuture, SessionEnvironment, ShellExecutor,
+    WriteStdin, effective_token_limit, redact_and_limit_in,
 };
 
 use crate::{
@@ -110,19 +110,23 @@ fn text(data: &[u8], limit: usize) -> (String, bool) {
     (String::from_utf8_lossy(kept).into_owned(), cut)
 }
 
+fn session_variables(session: Option<&SessionEnvironment>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    session.map_or_else(Vec::new, |session| {
+        session
+            .variables()
+            .iter()
+            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+            .collect()
+    })
+}
+
 impl ForegroundExecutor for Workspace {
     fn execute<'a>(
         &'a self,
         command: ForegroundCommand<'a>,
     ) -> ProcessFuture<'a, Result<ForegroundOutput, String>> {
         Box::pin(async move {
-            let env = command.session.map_or_else(Vec::new, |session| {
-                session
-                    .variables()
-                    .iter()
-                    .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
-                    .collect()
-            });
+            let env = session_variables(command.session);
             let finished = self
                 .run(Command {
                     script: command.command.to_owned(),
@@ -173,7 +177,12 @@ impl ShellExecutor for Workspace {
             let run = self.run(Command {
                 script: command.script,
                 cwd,
-                env: Vec::new(),
+                env: session_variables(
+                    command
+                        .session
+                        .as_ref()
+                        .filter(|_| !sim::mutated(Mutation::ShellEnvironmentDropped)),
+                ),
                 stdin: None,
                 timeout: None,
             });

@@ -1,7 +1,9 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{FactLog, Folded, OwnedFact, commit_fact, fold_facts};
+use nanocode_durability::facts::{
+    Decision, Fact, FactLog, Folded, Input, InputKind, OwnedFact, commit_fact, fold_facts,
+};
 use nanocode_sync::{future, mpsc, oneshot};
 
 use super::fold::ClaudeFold;
@@ -16,6 +18,8 @@ type Job = Box<dyn for<'a> FnOnce(&'a mut Owner) -> Work<'a, ()> + Send>;
 #[doc(hidden)]
 pub struct ClaudeFacts {
     jobs: mpsc::UnboundedSender<Job>,
+    facts_only: bool,
+    reconciles: bool,
 }
 
 struct Owner {
@@ -26,6 +30,11 @@ struct Owner {
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
     nanocode_durability::agent_store_error(error)
+}
+
+fn raw(value: &impl serde::Serialize) -> Result<Box<serde_json::value::RawValue>> {
+    serde_json::value::to_raw_value(value)
+        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
 fn stopped() -> NanocodeError {
@@ -84,16 +93,33 @@ impl Owner {
 
     async fn commit(&mut self, fact: OwnedFact<super::ClaudeDecision>) -> Result<u64> {
         let folded = self.taken().await?;
-        match commit_fact(&*self.log, folded, fact).await {
+        let at = folded.seq();
+        let again = fact.clone();
+        let refused = match commit_fact(&*self.log, folded, fact).await {
             Ok((folded, seq)) => {
                 self.folded = Some(folded);
-                Ok(seq)
+                return Ok(seq);
             }
-            Err(error) => {
-                self.synced.clear();
-                Err(store_error(error))
-            }
+            Err(error) => error,
+        };
+        self.synced.clear();
+        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
+            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
+        {
+            return Err(store_error(refused));
         }
+        let folded = fold_facts::<ClaudeFold>(&*self.log)
+            .await
+            .map_err(store_error)?;
+        if folded.seq() == at {
+            self.folded = Some(folded);
+            return Err(store_error(refused));
+        }
+        let (folded, seq) = commit_fact(&*self.log, folded, again)
+            .await
+            .map_err(store_error)?;
+        self.folded = Some(folded);
+        Ok(seq)
     }
 
     async fn refresh(&mut self) -> Result<()> {
@@ -109,12 +135,56 @@ impl Owner {
 impl ClaudeFacts {
     #[doc(hidden)]
     pub fn open(log: Arc<dyn FactLog>) -> Result<Self> {
+        Self::opened(log, false)
+    }
+
+    pub(crate) fn opened(log: Arc<dyn FactLog>, facts_only: bool) -> Result<Self> {
+        let reconciles = log.reconciles();
         let jobs = spawn(Owner {
             log,
             folded: None,
             synced: Vec::new(),
         })?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            facts_only,
+            reconciles,
+        })
+    }
+
+    pub(crate) const fn facts_only(&self) -> bool {
+        self.facts_only
+    }
+
+    pub(crate) const fn reconciles(&self) -> bool {
+        self.reconciles
+    }
+
+    pub(crate) async fn decide(&self, turn: &str, decision: super::ClaudeDecision) -> Result<u64> {
+        let session = match &decision {
+            super::ClaudeDecision::Rendering { .. } => true,
+            super::ClaudeDecision::Compacted { .. } => {
+                !crate::sim::mutated(crate::sim::Mutation::CompactionStaysHarness)
+            }
+            _ => false,
+        };
+        let fact = match (self.facts_only, &decision) {
+            (true, super::ClaudeDecision::Template { .. }) => {
+                return Err(NanocodeError::InvalidRequest(
+                    "a facts-only Claude session renders from a rendering template".into(),
+                ));
+            }
+            (true, _) if !session => Fact::Input(Input {
+                turn: turn.to_owned(),
+                kind: InputKind::Harness,
+                value: raw(&decision)?,
+                metadata: raw(&())?,
+                hand: None,
+                first: None,
+            }),
+            _ => Fact::Decision(Decision::Backend(decision)),
+        };
+        self.commit(fact).await
     }
 
     async fn run<R: Send + 'static>(
@@ -142,6 +212,13 @@ impl ClaudeFacts {
         });
         self.jobs.send(job).map_err(|_| stopped())?;
         replied.await.map_err(|_| stopped())
+    }
+
+    pub(crate) async fn holds(&self, input: nanocode_durability::facts::InputKind) -> Result<bool> {
+        self.run(move |owner| {
+            Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
+        })
+        .await?
     }
 
     #[doc(hidden)]

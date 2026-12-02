@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nanocode_durability_core::{
-    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, Intent,
-    IntentTarget, ModelOut, Seen,
+    Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
+    IntentTarget, Marker, ModelOut, Seen, TurnStatus,
 };
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde_json::{Map, Value, value::RawValue};
 
 use crate::client::{
     Prompt, PromptInput, UserInput,
-    responses::{ContentItem, ResponseItem},
+    responses::{ContentItem, RenderTemplate, ResponseHistory, ResponseItem, ResponsesInput},
     session::{TOOL_OUTPUT_TOKEN_LIMIT, folded_item, install_history_with_provenance},
 };
 
@@ -38,6 +38,54 @@ pub enum CodexDecision {
         items: Vec<ResponseItem>,
     },
     Prefix(Vec<ResponseItem>),
+    Render(Box<RenderTemplate>),
+    LogicalTurn(u64),
+    Context {
+        workspace: String,
+        item: ResponseItem,
+    },
+    Compacting(Box<Compacting>),
+    Settings(Settings),
+    Reasoning(crate::reasoning::ReasoningState),
+    Continued(Option<(String, usize)>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Settings {
+    pub(crate) thinking: crate::Thinking,
+    pub(crate) service_tier: crate::ServiceTier,
+    pub(crate) reasoning_mode: crate::ReasoningMode,
+}
+
+impl Settings {
+    pub(crate) const fn new(
+        thinking: crate::Thinking,
+        service_tier: crate::ServiceTier,
+        reasoning_mode: crate::ReasoningMode,
+    ) -> Self {
+        Self {
+            thinking,
+            service_tier,
+            reasoning_mode,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Compacting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template: Option<Template>,
+    prefix: Vec<ResponseItem>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    client_authored: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<Context>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render: Option<Rendered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<crate::reasoning::ReasoningState>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -51,6 +99,52 @@ pub struct CodexFold {
     nested: BTreeSet<String>,
     abandoned: BTreeSet<String>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render: Option<Rendered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<Context>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prompted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacting: Option<Box<Compacting>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unrooted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<crate::reasoning::ReasoningState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unplaced: BTreeMap<String, Unplaced>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Unplaced {
+    input: String,
+    text: Vec<String>,
+}
+
+pub(crate) enum SteerReceipt<'a> {
+    Placed(&'a str),
+    Unplaced(&'a str),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Context {
+    workspace: String,
+    item: ResponseItem,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Rendered {
+    template: Box<RenderTemplate>,
+    logical_turn: u64,
+    sent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -71,7 +165,22 @@ enum Phase {
     Tools {
         model_out: u64,
         calls: Vec<Call>,
+        #[serde(default)]
+        round: Box<Round>,
     },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Round {
+    start: usize,
+    id: String,
+    output: Vec<ResponseItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settled: Vec<Call>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -90,6 +199,8 @@ struct Call {
     intended: bool,
     output: bool,
     items: Option<Vec<ResponseItem>>,
+    #[serde(default)]
+    success: bool,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +218,11 @@ struct LegacySnapshot {
     request_prefix: Option<Vec<ResponseItem>>,
     #[serde(default)]
     client_authored: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Replaced {
+    output: Vec<ResponseItem>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +255,9 @@ impl DurableFold for CodexFold {
     type Decision = CodexDecision;
 
     fn apply(&mut self, seq: u64, fact: Seen<'_, CodexDecision>) -> Result<(), FoldError> {
+        if matches!(fact, Fact::Decision(Decision::Backend(_))) && self.pristine() {
+            self.unrooted = true;
+        }
         match fact {
             Fact::Base(base) => self.base(seq, &base),
             Fact::Input(input) => self.input(seq, &input),
@@ -146,11 +265,23 @@ impl DurableFold for CodexFold {
             Fact::Intent(intent) => self.intent(seq, &intent),
             Fact::EffectResult(result) => self.effect_result(seq, &result),
             Fact::Decision(decision) => self.decision(seq, decision),
+            Fact::Marker(Marker::Status {
+                turn,
+                status: TurnStatus::Finished { .. },
+            }) => {
+                if self.open.as_ref() == Some(&turn) {
+                    self.open = None;
+                }
+                Ok(())
+            }
             Fact::Marker(_) => Ok(()),
         }
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
+        if let Some(rendered) = &self.render {
+            return self.render_request(rendered);
+        }
         let mut request = self
             .template
             .as_ref()
@@ -169,7 +300,50 @@ pub(crate) struct OpenCall {
     pub(crate) output: bool,
 }
 
+pub(crate) enum RoundStep {
+    Settled {
+        items: Vec<ResponseItem>,
+        success: bool,
+    },
+    Intended,
+    Undispatched,
+}
+
+pub(crate) struct OpenRound {
+    pub(crate) history: Vec<ResponseItem>,
+    pub(crate) id: String,
+    pub(crate) output: Vec<ResponseItem>,
+    pub(crate) continuation: Option<(String, usize)>,
+    pub(crate) steps: Vec<(String, RoundStep)>,
+}
+
 impl CodexFold {
+    fn render_request(&self, rendered: &Rendered) -> Result<Vec<u8>, FoldError> {
+        let history = ResponseHistory::new(self.history.clone());
+        let continuation = self.previous_response_id.as_deref().zip(rendered.sent);
+        rendered
+            .template
+            .render(
+                ResponsesInput::history(&self.prefix, &history, None),
+                continuation,
+                rendered.logical_turn,
+            )
+            .map(String::into_bytes)
+            .map_err(|error| FoldError::Encode(error.to_string()))
+    }
+
+    pub(crate) fn logical_turn(&self) -> Option<(u64, Option<&str>)> {
+        self.render
+            .as_ref()
+            .map(|rendered| (rendered.logical_turn, rendered.owner.as_deref()))
+    }
+
+    pub(crate) fn rendered_template(&self) -> Option<(&RenderTemplate, u64)> {
+        self.render
+            .as_ref()
+            .map(|rendered| (&*rendered.template, rendered.logical_turn))
+    }
+
     pub(crate) fn prefix(&self) -> &[ResponseItem] {
         &self.prefix
     }
@@ -188,12 +362,143 @@ impl CodexFold {
         self.previous_response_id.as_deref()
     }
 
+    pub(crate) fn context(&self) -> Option<(&str, &ResponseItem)> {
+        self.context
+            .as_ref()
+            .map(|context| (context.workspace.as_str(), &context.item))
+    }
+
+    pub(crate) const fn client_authored(&self) -> &BTreeSet<String> {
+        &self.client_authored
+    }
+
+    pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
+        if let Some(input) = self.steers.get(message_id) {
+            return Some(SteerReceipt::Placed(input));
+        }
+        self.unplaced
+            .get(message_id)
+            .map(|unplaced| SteerReceipt::Unplaced(&unplaced.input))
+    }
+
+    fn place(&mut self, items: &[ResponseItem]) {
+        if self.unplaced.is_empty() {
+            return;
+        }
+        let messages: Vec<Vec<&str>> = items
+            .iter()
+            .filter_map(|item| match item {
+                ResponseItem::Message {
+                    role: crate::client::MessageRole::User,
+                    content,
+                    ..
+                } => Some(content_text(content)),
+                _ => None,
+            })
+            .collect();
+        let placed: Vec<String> = self
+            .unplaced
+            .iter()
+            .filter(|(_, unplaced)| {
+                messages.iter().any(|text| {
+                    text.iter()
+                        .copied()
+                        .eq(unplaced.text.iter().map(String::as_str))
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in placed {
+            if let Some(unplaced) = self.unplaced.remove(&id) {
+                self.steers.insert(id, unplaced.input);
+            }
+        }
+    }
+
+    pub(crate) fn open_turn(&self) -> Option<&str> {
+        self.open
+            .as_deref()
+            .filter(|_| !matches!(self.phase, Phase::Prompting { .. }))
+    }
+
+    const fn renders(&self) -> bool {
+        self.render.is_some()
+    }
+
+    pub(crate) fn resumable_history(&self) -> Vec<ResponseItem> {
+        let mut history = self.history.clone();
+        if let Phase::Tools { calls, .. } = &self.phase {
+            let tokens = self.tokens();
+            for call in calls {
+                let items = call.items.clone().unwrap_or_else(|| {
+                    let unknown = nanocode_code_mode::contract::ToolOutputBody::Text(
+                        crate::model::UNKNOWN_OUTCOME.into(),
+                    );
+                    vec![match call.kind {
+                        Kind::Function => {
+                            crate::model::function_tool_output(call.id.clone(), unknown)
+                        }
+                        Kind::Custom => crate::model::custom_tool_output(call.id.clone(), unknown),
+                        Kind::Rendered => {
+                            crate::model::tool_search_output(call.id.clone(), Vec::new())
+                        }
+                    }]
+                });
+                history.extend(items.into_iter().enumerate().filter_map(|(index, item)| {
+                    folded_item(item, tokens, &format!("{}:{index}", call.id))
+                }));
+            }
+            history.extend(self.queued.iter().cloned());
+        }
+        history
+    }
+
     pub(crate) const fn ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
     }
 
+    pub(crate) fn open_round(&self) -> Option<OpenRound> {
+        let Phase::Tools { calls, round, .. } = &self.phase else {
+            return None;
+        };
+        if round.id.is_empty() || !self.queued.is_empty() || round.start > self.history.len() {
+            return None;
+        }
+        let continuation = self
+            .render
+            .as_ref()
+            .filter(|rendered| rendered.template.stores())
+            .and_then(|_| {
+                let sent = round.sent?.checked_sub(self.prefix.len())?;
+                Some((round.previous_response_id.clone()?, sent))
+            });
+        let steps = round
+            .settled
+            .iter()
+            .chain(calls)
+            .map(|call| {
+                let step = match &call.items {
+                    Some(items) => RoundStep::Settled {
+                        items: items.clone(),
+                        success: call.success,
+                    },
+                    None if call.intended || call.output => RoundStep::Intended,
+                    None => RoundStep::Undispatched,
+                };
+                (call.id.clone(), step)
+            })
+            .collect();
+        Some(OpenRound {
+            history: self.history[..round.start].to_vec(),
+            id: round.id.clone(),
+            output: round.output.clone(),
+            continuation,
+            steps,
+        })
+    }
+
     pub(crate) fn open_call(&self, id: &str) -> Option<OpenCall> {
-        let Phase::Tools { model_out, calls } = &self.phase else {
+        let Phase::Tools { model_out, calls, .. } = &self.phase else {
             return None;
         };
         calls
@@ -221,6 +526,10 @@ impl CodexFold {
             return call.items.iter().flatten().find(answers);
         }
         self.history.iter().rev().find(answers)
+    }
+
+    pub(crate) fn tool_output_tokens(&self) -> usize {
+        self.tokens()
     }
 
     fn tokens(&self) -> usize {
@@ -259,6 +568,36 @@ impl CodexFold {
     }
 
     fn input(&mut self, seq: u64, input: &Input<&RawValue>) -> Result<(), FoldError> {
+        if let InputKind::Steer {
+            message_id: Some(message_id),
+        } = &input.kind
+        {
+            let prompt: Prompt = decode(seq, "steer", input.value)?;
+            if !self.steers.contains_key(message_id) {
+                self.unplaced.insert(
+                    message_id.clone(),
+                    Unplaced {
+                        input: input.value.get().to_owned(),
+                        text: instruction_text(&prompt.instruction),
+                    },
+                );
+            }
+            return Ok(());
+        }
+        if matches!(input.kind, InputKind::Prompt) {
+            self.prompted = true;
+        }
+        if self.prompted == matches!(input.kind, InputKind::Prompt) {
+            self.open = Some(input.turn.clone());
+        }
+        if matches!(input.kind, InputKind::Harness) {
+            let decision: CodexDecision = decode(seq, "harness decision", input.value)?;
+            self.backend(seq, &decision)?;
+            if let (CodexDecision::LogicalTurn(_), Some(rendered)) = (&decision, &mut self.render) {
+                rendered.owner = Some(input.turn.clone());
+            }
+            return Ok(());
+        }
         let prompt: Prompt = decode(seq, "prompt", input.value)?;
         match text_content(&prompt.instruction) {
             Some(content) => {
@@ -280,6 +619,9 @@ impl CodexFold {
     }
 
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
+        if let Some(compacting) = self.compacting.take() {
+            return self.install(seq, *compacting, out);
+        }
         if out.content.is_some() {
             return Err(rejected(
                 seq,
@@ -293,18 +635,34 @@ impl CodexFold {
             ));
         }
         let response: Response = decode(seq, "response", out.response)?;
+        if !self.prompted {
+            self.open = Some(out.turn.clone());
+        }
         let calls = response
             .output
             .iter()
             .enumerate()
             .filter_map(|(block, item)| call(block, item))
             .collect::<Vec<_>>();
+        let round = (!calls.is_empty()).then(|| Round {
+            start: self.history.len(),
+            id: response.id.clone(),
+            output: response.output.clone(),
+            previous_response_id: self.previous_response_id.clone(),
+            sent: self.render.as_ref().and_then(|rendered| rendered.sent),
+            settled: Vec::new(),
+        });
         self.previous_response_id = Some(response.id);
         self.record(response.output, &format!("{seq}"));
-        if !calls.is_empty() {
+        let held = self.prefix.len() + self.history.len();
+        if let Some(rendered) = &mut self.render {
+            rendered.sent = Some(held);
+        }
+        if let Some(round) = round {
             self.phase = Phase::Tools {
                 model_out: seq,
                 calls,
+                round: Box::new(round),
             };
         }
         Ok(())
@@ -339,7 +697,7 @@ impl CodexFold {
     }
 
     fn call(&mut self, seq: u64, id: &str) -> Result<(u64, &mut Call), FoldError> {
-        let Phase::Tools { model_out, calls } = &mut self.phase else {
+        let Phase::Tools { model_out, calls, .. } = &mut self.phase else {
             return Err(rejected(
                 seq,
                 "a Codex tool call arrived outside a tool round",
@@ -364,14 +722,16 @@ impl CodexFold {
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
         let output =
             ToolOutput::from_wire(wire).map_err(|error| rejected(seq, error.to_string()))?;
+        let renders = self.renders();
         let (_, call) = self.call(seq, &result.call_id)?;
-        if !call.intended {
+        if !call.intended && !renders {
             return Err(rejected(seq, "a Codex tool result has no intent before it"));
         }
         if call.output {
             return Err(rejected(seq, "a Codex tool result arrived twice"));
         }
         call.output = true;
+        call.success = output.success;
         call.items = match call.kind {
             Kind::Function => Some(vec![crate::model::function_tool_output(
                 call.id.clone(),
@@ -388,12 +748,15 @@ impl CodexFold {
     }
 
     fn settle(&mut self) {
-        let Phase::Tools { calls, .. } = &mut self.phase else {
+        let Phase::Tools { calls, round, .. } = &mut self.phase else {
             return;
         };
         let done = calls.iter().take_while(|call| call.items.is_some()).count();
         let settled = calls.drain(..done).collect::<Vec<_>>();
         let finished = calls.is_empty();
+        if !finished {
+            round.settled.extend(settled.iter().cloned());
+        }
         if finished {
             self.phase = Phase::Ready;
         }
@@ -413,6 +776,7 @@ impl CodexFold {
     fn decision(&mut self, seq: u64, decision: Decision<&CodexDecision>) -> Result<(), FoldError> {
         match decision {
             Decision::Time { .. } | Decision::Id { .. } | Decision::Host { .. } => Ok(()),
+            Decision::Route { .. } if self.unrooted && self.template.is_none() => Ok(()),
             Decision::Route { model } => {
                 let template = self.template.as_mut().ok_or_else(|| {
                     rejected(seq, "a Codex route switch arrived before its template")
@@ -443,6 +807,7 @@ impl CodexFold {
                 Ok(())
             }
             CodexDecision::Items(items) => {
+                self.place(items);
                 self.record(items.iter().cloned(), &format!("{seq}"));
                 Ok(())
             }
@@ -453,11 +818,167 @@ impl CodexFold {
                 item,
                 initial_context,
             } => self.compacted(seq, item, initial_context),
-            CodexDecision::Splice { from, to, items } => self.splice(seq, *from, *to, items),
+            CodexDecision::Splice { from, to, items } => {
+                self.place(items);
+                self.splice(seq, *from, *to, items)
+            }
             CodexDecision::Prefix(items) => {
                 self.prefix.clone_from(items);
+                self.discontinue();
                 Ok(())
             }
+            CodexDecision::Render(template) => {
+                match &mut self.render {
+                    Some(rendered) => rendered.template.clone_from(template),
+                    None => {
+                        self.render = Some(Rendered {
+                            template: template.clone(),
+                            logical_turn: 0,
+                            sent: None,
+                            owner: None,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            CodexDecision::LogicalTurn(_) if self.unrooted && self.render.is_none() => Ok(()),
+            CodexDecision::LogicalTurn(turn) => {
+                let rendered = self.render.as_mut().ok_or_else(|| {
+                    rejected(
+                        seq,
+                        "a Codex logical turn arrived before its render template",
+                    )
+                })?;
+                rendered.logical_turn = *turn;
+                Ok(())
+            }
+            CodexDecision::Context { workspace, item } => {
+                self.context = Some(Context {
+                    workspace: workspace.clone(),
+                    item: item.clone(),
+                });
+                Ok(())
+            }
+            CodexDecision::Settings(settings) => {
+                self.settings = Some(*settings);
+                Ok(())
+            }
+            CodexDecision::Continued(continued) => {
+                let rendered = self.render.as_mut().ok_or_else(|| {
+                    rejected(seq, "a Codex continuation arrived before its render template")
+                })?;
+                rendered.sent = continued.as_ref().map(|(_, sent)| *sent);
+                self.previous_response_id = continued.as_ref().map(|(id, _)| id.clone());
+                Ok(())
+            }
+            CodexDecision::Reasoning(reasoning) => {
+                self.reasoning = Some(reasoning.clone());
+                Ok(())
+            }
+            CodexDecision::Compacting(compacting) => {
+                if self.compacting.is_some() {
+                    return Err(rejected(seq, "a Codex compaction opened twice"));
+                }
+                self.compacting = Some(compacting.clone());
+                Ok(())
+            }
+        }
+    }
+
+    fn pristine(&self) -> bool {
+        !self.unrooted
+            && !self.prompted
+            && self.template.is_none()
+            && self.render.is_none()
+            && self.history.is_empty()
+            && self.prefix.is_empty()
+            && self.open.is_none()
+            && matches!(self.phase, Phase::Ready)
+    }
+
+    pub(crate) fn continued(&self) -> Option<(&str, usize)> {
+        self.previous_response_id
+            .as_deref()
+            .zip(self.render.as_ref().and_then(|rendered| rendered.sent))
+    }
+
+    pub(crate) fn continuation(&self) -> Option<(String, usize)> {
+        let rendered = self.render.as_ref().filter(|rendered| rendered.template.stores())?;
+        let sent = rendered.sent?.checked_sub(self.prefix.len())?;
+        Some((self.previous_response_id.clone()?, sent))
+    }
+
+    pub(crate) const fn settings(&self) -> Option<Settings> {
+        self.settings
+    }
+
+    pub(crate) const fn reasoning(&self) -> Option<&crate::reasoning::ReasoningState> {
+        self.reasoning.as_ref()
+    }
+
+    pub(crate) fn compaction(
+        &self,
+        logical_turn: u64,
+        owner: &str,
+        settings: Option<Settings>,
+    ) -> Compacting {
+        Compacting {
+            settings: settings.or(self.settings),
+            reasoning: self.reasoning.clone(),
+            template: self.template.clone(),
+            prefix: self.prefix.clone(),
+            client_authored: self.client_authored.clone(),
+            context: self.context.clone(),
+            render: self.render.as_ref().map(|rendered| Rendered {
+                template: rendered.template.clone(),
+                logical_turn: if crate::sim::mutated(crate::sim::Mutation::CompactionTurnUncounted)
+                {
+                    rendered.logical_turn
+                } else {
+                    logical_turn
+                },
+                sent: None,
+                owner: Some(owner.to_owned()),
+            }),
+        }
+    }
+
+    fn install(
+        &mut self,
+        seq: u64,
+        compacting: Compacting,
+        out: &ModelOut<&RawValue>,
+    ) -> Result<(), FoldError> {
+        if matches!(self.phase, Phase::Tools { .. }) {
+            return Err(rejected(seq, "a Codex compaction arrived inside a round"));
+        }
+        let response: Replaced = decode(seq, "compacted history", out.response)?;
+        let Compacting {
+            template,
+            prefix,
+            client_authored,
+            context,
+            render,
+            settings,
+            reasoning,
+        } = compacting;
+        self.settings = settings;
+        self.reasoning = reasoning;
+        self.template = template;
+        self.prefix = prefix;
+        self.client_authored = client_authored;
+        self.context = context;
+        self.render = render;
+        self.history = response.output;
+        self.previous_response_id = None;
+        self.queued.clear();
+        self.unrooted = false;
+        Ok(())
+    }
+
+    fn discontinue(&mut self) {
+        if let Some(rendered) = &mut self.render {
+            rendered.sent = None;
         }
     }
 
@@ -470,6 +991,9 @@ impl CodexFold {
     ) -> Result<(), FoldError> {
         let from = usize::try_from(from).expect("u32 fits usize");
         let to = usize::try_from(to).expect("u32 fits usize");
+        if self.unrooted && to > self.history.len() {
+            return Ok(());
+        }
         if from > to || to > self.history.len() {
             return Err(rejected(seq, "a Codex splice falls outside the history"));
         }
@@ -483,6 +1007,7 @@ impl CodexFold {
         }
         self.queued.clear();
         self.history.splice(from..to, items.iter().cloned());
+        self.discontinue();
         Ok(())
     }
 
@@ -554,6 +1079,7 @@ impl CodexFold {
             &self.client_authored,
         );
         self.previous_response_id = None;
+        self.discontinue();
         Ok(())
     }
 }
@@ -576,7 +1102,31 @@ fn call(block: usize, item: &ResponseItem) -> Option<Call> {
         intended: false,
         output: false,
         items: None,
+        success: false,
     })
+}
+
+fn instruction_text(instruction: &PromptInput) -> Vec<String> {
+    match instruction {
+        PromptInput::Text(text) => vec![text.as_str().to_owned()],
+        PromptInput::Content(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                UserInput::Text { text } => Some(text.as_str().to_owned()),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+fn content_text(content: &[ContentItem]) -> Vec<&str> {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ContentItem::InputText { text } => Some(&**text),
+            _ => None,
+        })
+        .collect()
 }
 
 fn text_content(instruction: &PromptInput) -> Option<Vec<ContentItem>> {

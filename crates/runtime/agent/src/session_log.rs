@@ -2834,6 +2834,21 @@ pub struct SessionLog<H: ?Sized> {
 impl<H: Sql + ?Sized> SessionLog<H> {
     pub const FORMAT: u32 = MIGRATIONS.len() as u32;
 
+    pub const SCHEMAS: [crate::durability::Schema; 3] = [
+        crate::durability::Schema {
+            component: COMPONENT,
+            migrations: &MIGRATIONS,
+        },
+        crate::durability::Schema {
+            component: INDEXES_COMPONENT,
+            migrations: &INDEXES,
+        },
+        crate::durability::Schema {
+            component: ORDER_COMPONENT,
+            migrations: &ORDER,
+        },
+    ];
+
     pub fn new(host: Arc<H>, scope: impl Into<Arc<str>>, migrated: &Migrated) -> Self {
         migrated.assert_opens(COMPONENT, &MIGRATIONS);
         Self {

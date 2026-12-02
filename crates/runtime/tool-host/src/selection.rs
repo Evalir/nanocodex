@@ -257,6 +257,8 @@ pub struct Tools {
 
     pub(crate) full_code_tools: Option<Arc<[String]>>,
 
+    pub(crate) direct_code_tools: Arc<[String]>,
+
     pub(crate) code_tools_layout: crate::code_mode_description::ExecLayout,
 
     pub(crate) text_pins: Option<Arc<dyn crate::TextPins>>,
@@ -332,6 +334,7 @@ impl Default for Tools {
             tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
             brief_code_tools: Arc::from([]),
             full_code_tools: None,
+            direct_code_tools: Arc::from([]),
             code_tools_layout: crate::code_mode_description::ExecLayout::default(),
             text_pins: None,
         }
@@ -710,6 +713,12 @@ impl Tools {
     }
 
     #[must_use]
+    pub fn direct_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.direct_code_tools = names.into_iter().collect();
+        self
+    }
+
+    #[must_use]
     pub fn code_tools_heading(mut self, heading: impl Into<Arc<str>>) -> Self {
         self.code_tools_layout.heading = Some(heading.into());
         self
@@ -866,6 +875,10 @@ impl Tool for Described {
         self.inner.running_tasks()
     }
 
+    fn background_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
+        self.inner.background_tasks()
+    }
+
     fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         session_id: &'life1 str,
@@ -914,6 +927,12 @@ impl ToolsBuilder {
     #[must_use]
     pub fn full_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.tools = self.tools.full_code_tools(names);
+        self
+    }
+
+    #[must_use]
+    pub fn direct_code_tools(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.tools = self.tools.direct_code_tools(names);
         self
     }
 

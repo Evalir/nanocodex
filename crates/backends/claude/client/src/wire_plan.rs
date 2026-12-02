@@ -194,6 +194,8 @@ pub struct RecordBatch {
 pub trait RecordSource: Send + Sync {
     fn batch_bytes(&self) -> u64;
 
+    fn hold(&self, bytes: u64) -> BoxFuture<'_, Result<Hold, ClaudeError>>;
+
     fn read(
         &self,
         keys: Vec<Arc<str>>,
@@ -534,6 +536,17 @@ enum Stage {
     Done,
 }
 
+struct Joined {
+    bytes: Vec<u8>,
+    _hold: Hold,
+}
+
+impl AsRef<[u8]> for Joined {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 struct Opening {
     plan: Arc<Plan>,
     next: usize,
@@ -557,7 +570,13 @@ impl Opening {
             return Ok(Some(first));
         }
         let capacity = self.chunk_bytes.min(self.plan.length);
-        let mut joined = nanocode_bytes::BytesMut::with_capacity(capacity);
+        let source = self
+            .plan
+            .source
+            .clone()
+            .expect("a plan joins chunks only under a record source");
+        let hold = source.hold(capacity as u64).await?;
+        let mut joined = Vec::with_capacity(capacity);
         joined.extend_from_slice(&first);
         let mut length = first.len();
         drop(first);
@@ -569,7 +588,14 @@ impl Opening {
             length += chunk.len();
             joined.extend_from_slice(&chunk);
         }
-        let joined = joined.freeze();
+        assert!(
+            joined.len() <= capacity,
+            "a coalesced chunk stays within the bytes it holds"
+        );
+        let joined = Bytes::from_owner(Joined {
+            bytes: joined,
+            _hold: hold,
+        });
         assert_eq!(joined.len(), length, "a coalesced chunk holds its pieces");
         assert!(
             joined.len() <= self.chunk_bytes,

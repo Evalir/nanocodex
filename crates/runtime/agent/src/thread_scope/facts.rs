@@ -330,7 +330,7 @@ impl FactSink for Sink<'_> {
         }
         self.put(Record::Stored {
             key: digest.key().as_str().to_owned(),
-            value: Arc::from(json.get()),
+            value: json.get().into(),
         })
     }
 

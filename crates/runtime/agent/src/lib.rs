@@ -3,6 +3,7 @@ pub use nanocode_agent_core::Agent;
 pub use nanocode_agent_core::*;
 pub use nanocode_durability as durability;
 mod delegates;
+mod gate_log;
 mod handoff;
 mod one_log;
 mod remote;
@@ -15,6 +16,7 @@ mod stored_event;
 mod thread_scope;
 mod turn_inbox;
 mod turn_log;
+pub use gate_log::GateLog;
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };

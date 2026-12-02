@@ -714,6 +714,17 @@ impl ToolRegistry {
         self.catalog = OnceLock::new();
     }
 
+    pub(super) fn also_direct(&mut self, names: &[String]) {
+        for name in names {
+            if let Some(&index) = self.by_name.get(name.as_str())
+                && self.exposures[index] == ToolExposure::CodeModeOnly
+            {
+                self.exposures[index] = ToolExposure::DirectAndCodeMode;
+                self.catalog = OnceLock::new();
+            }
+        }
+    }
+
     pub(super) fn extend(
         &mut self,
         tools: impl IntoIterator<Item = (Arc<dyn Tool>, ToolExposure)>,

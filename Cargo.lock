@@ -183,6 +183,8 @@ dependencies = [
  "nanocode-computer",
  "nanocode-durability",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-io",
  "nanocode-platform",
@@ -208,6 +210,8 @@ dependencies = [
  "nanocode-code-mode",
  "nanocode-digest",
  "nanocode-durability",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-platform",
  "nanocode-scope",
  "nanocode-subagents",
@@ -253,6 +257,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent",
  "nanocode-agent-core",
+ "nanocode-computer",
  "nanocode-computer-repl",
  "nanocode-durability",
  "nanocode-executor",
@@ -357,6 +362,8 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
@@ -427,6 +434,8 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-home",
  "nanocode-http",
  "nanocode-image",
@@ -765,6 +774,35 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-turnlog",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nanocode-gatelog"
+version = "0.7.0"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-machine",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-zstd",
+ "serde",
+]
+
+[[package]]
+name = "nanocode-gates"
+version = "0.7.0"
+dependencies = [
+ "nanocode-bytes",
+ "nanocode-durability-core",
+ "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-sync",
+ "nanocode-tool-contracts",
+ "nanocode-tool-host",
+ "nanocode-workspace-fs",
  "serde",
  "serde_json",
 ]
@@ -1213,6 +1251,7 @@ dependencies = [
  "djs-base",
  "graviola",
  "nanocode",
+ "nanocode-agent",
  "nanocode-agent-core",
  "nanocode-agent-types",
  "nanocode-backend-antigravity",
@@ -1231,7 +1270,10 @@ dependencies = [
  "nanocode-durability",
  "nanocode-durability-core",
  "nanocode-executor",
+ "nanocode-gatelog",
+ "nanocode-gates",
  "nanocode-hands",
+ "nanocode-home",
  "nanocode-http",
  "nanocode-io",
  "nanocode-live",
@@ -1254,6 +1296,7 @@ dependencies = [
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tls",
+ "nanocode-tool-host",
  "nanocode-tool-provider",
  "nanocode-tool-runtime",
  "nanocode-trace",

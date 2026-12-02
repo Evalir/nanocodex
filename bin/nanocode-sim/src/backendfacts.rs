@@ -26,8 +26,12 @@ use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
 mod cursor_tools;
+mod gates;
 mod prefetch;
+mod resend;
+mod retry;
 mod session;
+mod standing;
 mod stream;
 
 const SCOPE: &str = "backend-facts";
@@ -62,10 +66,22 @@ pub enum BackendFactsMutation {
     LendBlocksOwner,
     SteerWaitsConversation,
     CodeOnlyToolsStayStatic,
+    FoldResumeReadmits,
+    CompactionStaysHarness,
+    UnresolvedReadReportedUnknown,
+    RetryReadmits,
+    StandingUnrestored,
+    ImagesKeptAsBlobs,
+    ReceiptsBelowWindow,
+    CompactionForgetsLasting,
+    EscalationReplaySkipped,
+    SummaryRefusalForgotten,
+    CompactionPaceUnrestored,
+    CompactionBeforeReplay,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 23] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -77,6 +93,18 @@ impl BackendFactsMutation {
         Self::LendBlocksOwner,
         Self::SteerWaitsConversation,
         Self::CodeOnlyToolsStayStatic,
+        Self::FoldResumeReadmits,
+        Self::CompactionStaysHarness,
+        Self::UnresolvedReadReportedUnknown,
+        Self::RetryReadmits,
+        Self::StandingUnrestored,
+        Self::ImagesKeptAsBlobs,
+        Self::ReceiptsBelowWindow,
+        Self::CompactionForgetsLasting,
+        Self::EscalationReplaySkipped,
+        Self::SummaryRefusalForgotten,
+        Self::CompactionPaceUnrestored,
+        Self::CompactionBeforeReplay,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -93,6 +121,18 @@ impl BackendFactsMutation {
             Self::LendBlocksOwner => "lend_blocks_owner",
             Self::SteerWaitsConversation => "steer_waits_conversation",
             Self::CodeOnlyToolsStayStatic => "code_only_tools_stay_static",
+            Self::FoldResumeReadmits => "fold_resume_readmits",
+            Self::CompactionStaysHarness => "compaction_stays_harness",
+            Self::UnresolvedReadReportedUnknown => "unresolved_read_reported_unknown",
+            Self::RetryReadmits => "retry_readmits",
+            Self::StandingUnrestored => "standing_unrestored",
+            Self::ImagesKeptAsBlobs => "images_kept_as_blobs",
+            Self::ReceiptsBelowWindow => "receipts_below_window",
+            Self::CompactionForgetsLasting => "compaction_forgets_lasting",
+            Self::EscalationReplaySkipped => "escalation_replay_skipped",
+            Self::SummaryRefusalForgotten => "summary_refusal_forgotten",
+            Self::CompactionPaceUnrestored => "compaction_pace_unrestored",
+            Self::CompactionBeforeReplay => "compaction_before_replay",
         }
     }
 
@@ -872,6 +912,54 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode::claude::sim::Mutation::CodeOnlyToolsStayStatic,
             nanocode_backend_codex::sim::Mutation::None,
         ),
+        BackendFactsMutation::FoldResumeReadmits => (
+            nanocode::claude::sim::Mutation::FoldResumeReadmits,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionStaysHarness => (
+            nanocode::claude::sim::Mutation::CompactionStaysHarness,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::UnresolvedReadReportedUnknown => (
+            nanocode::claude::sim::Mutation::UnresolvedReadReportedUnknown,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::RetryReadmits => (
+            nanocode::claude::sim::Mutation::RetryReadmits,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::StandingUnrestored => (
+            nanocode::claude::sim::Mutation::StandingUnrestored,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::ImagesKeptAsBlobs => (
+            nanocode::claude::sim::Mutation::ImagesKeptAsBlobs,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::ReceiptsBelowWindow => (
+            nanocode::claude::sim::Mutation::ReceiptsBelowWindow,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionForgetsLasting => (
+            nanocode::claude::sim::Mutation::CompactionForgetsLasting,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::EscalationReplaySkipped => (
+            nanocode::claude::sim::Mutation::EscalationReplaySkipped,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::SummaryRefusalForgotten => (
+            nanocode::claude::sim::Mutation::SummaryRefusalForgotten,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionPaceUnrestored => (
+            nanocode::claude::sim::Mutation::CompactionPaceUnrestored,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
+        BackendFactsMutation::CompactionBeforeReplay => (
+            nanocode::claude::sim::Mutation::CompactionBeforeReplay,
+            nanocode_backend_codex::sim::Mutation::None,
+        ),
         _ => (
             nanocode::claude::sim::Mutation::None,
             nanocode_backend_codex::sim::Mutation::None,
@@ -897,12 +985,20 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let session = session::run(seed)?;
         let streamed = stream::run(seed)?;
         let cursor_tools = cursor_tools::run(seed)?;
+        let gated = gates::run(seed)?;
+        let retried = retry::run(seed)?;
+        let standing = standing::run(seed)?;
+        let resent = resend::run(seed)?;
         Ok([
             owned.to_le_bytes(),
             prefetched.to_le_bytes(),
             session.to_le_bytes(),
             streamed.to_le_bytes(),
             cursor_tools.to_le_bytes(),
+            gated.to_le_bytes(),
+            retried.to_le_bytes(),
+            standing.to_le_bytes(),
+            resent.to_le_bytes(),
         ]
         .iter()
         .fold(digest, |digest, bytes| fnv(digest, bytes)))

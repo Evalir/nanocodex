@@ -258,7 +258,11 @@ impl Pool {
         let fresh = written
             .await
             .map_err(|_| StoreError::Backend(POOL_WRITER_STOPPED.to_owned()))??;
-        self.hold(fresh.into_iter().map(|record| (record.key, record.value)));
+        self.hold(
+            fresh
+                .into_iter()
+                .map(|record| (record.key, record.value.into_arc())),
+        );
         Ok(())
     }
 }

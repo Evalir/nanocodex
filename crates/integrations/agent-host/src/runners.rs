@@ -209,7 +209,7 @@ impl RunnerAgents {
                             self.status_summary()
                         ),
                         RunnerProtocol::CodeMode => format!(
-                            "Hand {} status: {:?}. {}",
+                            "Runner hand {} status: {:?}. {}",
                             info.name,
                             info.status,
                             self.status_summary()

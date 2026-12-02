@@ -114,6 +114,10 @@ impl TurnControl {
     pub async fn cancel(&self) -> Result<()> {
         self.backend.cancel(self.key).await
     }
+
+    pub async fn end_after_tools(&self) -> Result<()> {
+        self.backend.end_after_tools(self.key).await
+    }
 }
 
 fn steer_validation_error(error: PromptValidationError) -> NanocodeError {

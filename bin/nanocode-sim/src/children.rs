@@ -42,6 +42,8 @@ const MESSAGE_PPM: u64 = 500_000;
 const MESSAGE_PEERS: usize = 2;
 const OUTPUT_BUDGET: usize = 16_384;
 const CODEX_CHILD_MODEL: &str = "gpt-6-luna";
+const RESUME_MESSAGE: &str =
+    "The sub-agent runtime restarted while your previous turn was running.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildMutation {
@@ -58,6 +60,7 @@ pub enum ChildMutation {
     DeliveryFresh,
     CancelUnretried,
     ConversationClaimed,
+    ResumeMessaged,
 }
 
 impl ChildMutation {
@@ -75,6 +78,7 @@ impl ChildMutation {
             "child-delivery-fresh" => Some(Self::DeliveryFresh),
             "child-cancel-unretried" => Some(Self::CancelUnretried),
             "child-conversation-claimed" => Some(Self::ConversationClaimed),
+            "child-resume-messaged" => Some(Self::ResumeMessaged),
             _ => None,
         }
     }
@@ -94,10 +98,11 @@ impl ChildMutation {
             Self::DeliveryFresh => "child-delivery-fresh",
             Self::CancelUnretried => "child-cancel-unretried",
             Self::ConversationClaimed => "child-conversation-claimed",
+            Self::ResumeMessaged => "child-resume-messaged",
         }
     }
 
-    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-forgets-notice|child-respawns-fresh|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
+    pub const NAMES: &'static str = "child-acks-early|child-adopts-turn|child-cancel-unretried|child-conversation-claimed|child-delivery-fresh|child-forgets-notice|child-respawns-fresh|child-resume-messaged|child-settles-lazily|coordinator-forgets-spawns|cross-family-stays-native|region-keeps-stale|region-skips-clear";
 }
 
 #[derive(Clone, Debug)]
@@ -1363,6 +1368,7 @@ impl ChildHost for Host {
             }
             let alive = children.live(|live| live.workers.contains_key(&session_id));
             let mut repeated = None;
+            let mut restarted = None;
             let steered = alive
                 && children.disk.with(|disk| {
                     let Some(child) = disk.children.get_mut(&session_id) else {
@@ -1387,11 +1393,19 @@ impl ChildHost for Host {
                                 .insert(delivery, format!("{request_id} (steer)"));
                         }
                     }
+                    if text.contains(RESUME_MESSAGE) {
+                        restarted = Some(format!(
+                            "remote_resume_steered: remote child {session_id} kept running turn {request_id} and was told its runtime restarted"
+                        ));
+                    }
                     child.received.push(text.clone());
                     true
                 });
             if let Some(repeated) = repeated {
                 children.world.wrong(repeated);
+            }
+            if let Some(restarted) = restarted {
+                children.world.wrong(restarted);
             }
             children.world.trace(&format!(
                 "child {session_id} steer {request_id} id {id:?} -> {steered} {}",

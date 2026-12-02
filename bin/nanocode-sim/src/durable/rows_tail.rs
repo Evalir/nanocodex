@@ -44,19 +44,19 @@ const LONG_COMPACT_PPM: u64 = 20_000;
 const LONG_COLD_PPM: u64 = 4_000;
 
 #[derive(Clone, Default)]
-struct Head {
-    owner: String,
-    fence: u64,
-    revision: u64,
-    payload: Option<String>,
-    tail: String,
-    pages: u64,
+pub(crate) struct Head {
+    pub(crate) owner: String,
+    pub(crate) fence: u64,
+    pub(crate) revision: u64,
+    pub(crate) payload: Option<String>,
+    pub(crate) tail: String,
+    pub(crate) pages: u64,
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Tables {
-    heads: BTreeMap<String, Head>,
-    pub(super) pages: BTreeMap<(String, u64), (String, String)>,
+pub(crate) struct Tables {
+    pub(crate) heads: BTreeMap<String, Head>,
+    pub(crate) pages: BTreeMap<(String, u64), (String, String)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -75,8 +75,8 @@ struct Ledger {
     fold_rows: u64,
 }
 
-pub(super) struct TailHost {
-    pub(super) tables: Atom<Tables>,
+pub(crate) struct TailHost {
+    pub(crate) tables: Atom<Tables>,
     rng: Atom<Rng>,
     calls: AtomicU64,
     listed: AtomicU64,
@@ -111,7 +111,7 @@ fn compacting(head: Option<&Head>, statement: &SqlStatement<'_>) -> bool {
 }
 
 impl TailHost {
-    pub(super) fn new(seed: u64, name: &str) -> Arc<Self> {
+    pub(crate) fn new(seed: u64, name: &str) -> Arc<Self> {
         Arc::new(Self {
             tables: Atom::new(Tables::default()),
             rng: Atom::new(Rng::derive(seed, name)),

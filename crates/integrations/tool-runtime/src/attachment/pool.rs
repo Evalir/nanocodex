@@ -128,6 +128,7 @@ pub struct RunnerServerConfig {
     timeout: Option<Duration>,
     mode: RemoteMode,
     workspace: Option<PathBuf>,
+    session: Option<String>,
 }
 impl RunnerServerConfig {
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
@@ -168,10 +169,15 @@ impl RunnerServerConfig {
             timeout: None,
             workspace: None,
             mode: RemoteMode::Alongside,
+            session: None,
         }
     }
     pub fn token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+    pub fn session(mut self, session_id: impl Into<String>) -> Self {
+        self.session = Some(session_id.into());
         self
     }
     pub const fn alongside(mut self) -> Self {
@@ -1037,8 +1043,11 @@ impl RunnerPool {
             ));
             let inner = Arc::new(ServerInner {
                 endpoint,
+                address: address.to_string(),
                 token,
                 supplied,
+                timeout: config.timeout,
+                session: config.session,
                 cancel,
                 task: Slot::new(Some(task)),
                 pool: Arc::downgrade(&self.inner),
@@ -1396,8 +1405,11 @@ pub struct RunnerServer {
 }
 struct ServerInner {
     endpoint: String,
+    address: String,
     token: String,
     supplied: bool,
+    timeout: Option<Duration>,
+    session: Option<String>,
     cancel: Arc<Signal>,
     task: Slot<JoinHandle<()>>,
     pool: Weak<PoolInner>,
@@ -1421,6 +1433,18 @@ impl RunnerServer {
     /// Whether the token came from the caller's configuration rather than being generated.
     pub fn token_supplied(&self) -> bool {
         self.inner.supplied
+    }
+    pub fn address(&self) -> &str {
+        &self.inner.address
+    }
+    pub fn mode(&self) -> RemoteMode {
+        self.inner.mode
+    }
+    pub fn call_timeout(&self) -> Option<Duration> {
+        self.inner.timeout
+    }
+    pub fn session(&self) -> Option<&str> {
+        self.inner.session.as_deref()
     }
     pub fn stop<'call>(
         &'call self,

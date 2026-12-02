@@ -20,25 +20,18 @@ pub(super) fn retryable_api_error_received(
     if event.is_terminal() {
         return None;
     }
-    let class = match event.event_type.as_deref() {
-        Some("response.incomplete") => "api_incomplete",
-        Some("response.failed") => {
-            if code.is_some_and(is_terminal_response_failure) {
-                return None;
-            }
-            match discriminator {
-                Some("server_is_overloaded" | "slow_down") => "api_overload",
-                Some("rate_limit_exceeded") => "api_rate_limit",
-                Some("server_error" | "websocket_connection_limit_reached") => "api_server",
-                _ => "api_failed",
-            }
+    let class = match (event.event_type.as_deref(), discriminator) {
+        (Some("response.incomplete"), _) => "api_incomplete",
+        (_, Some("server_is_overloaded" | "slow_down")) => "api_overload",
+        (_, Some("rate_limit_exceeded")) => "api_rate_limit",
+        (_, Some("turn_rate_limit_exceeded"))
+            if !crate::sim::mutated(crate::sim::Mutation::TurnRateLimitUnclassified) =>
+        {
+            "api_rate_limit"
         }
-        _ => match discriminator {
-            Some("server_is_overloaded" | "slow_down") => "api_overload",
-            Some("server_error" | "websocket_connection_limit_reached") => "api_server",
-            Some("rate_limit_exceeded") => "api_rate_limit",
-            _ => return None,
-        },
+        (_, Some("server_error" | "websocket_connection_limit_reached")) => "api_server",
+        (Some("response.failed"), _) => "api_failed",
+        _ => return None,
     };
 
     let server_delay = error

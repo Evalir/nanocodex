@@ -3,6 +3,7 @@ pub use error::EventError;
 
 mod data;
 mod observed;
+mod payload;
 mod text;
 mod wire;
 
@@ -19,5 +20,6 @@ pub use data::{
     ToolResultEvent, ToolStatus, TransportEvent,
 };
 pub use observed::{MessagePhases, ModelRetries, Retry, Shown, Streaming};
+pub use payload::EventPayload;
 pub use text::{AssistantText, AssistantTextUpdate};
 pub use wire::{AGENT_EVENT_PROTOCOL_VERSION, AgentEvent, AgentEventKind};

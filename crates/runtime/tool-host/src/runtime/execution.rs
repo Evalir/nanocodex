@@ -755,6 +755,7 @@ impl NativeToolRuntime {
             self.exec_yield = Some(after);
         }
         self.output_budget = tools.output_budget();
+        registry.also_direct(&tools.direct_code_tools);
         registry.hand_calls = tools
             .hand_calls
             .clone()
@@ -940,7 +941,7 @@ impl NativeToolRuntime {
                 ),
             );
         }
-        if self.is_code_only() {
+        if self.is_code_only() && self.registry.direct_definitions().next().is_none() {
             return native;
         }
         let mut direct = group_direct_code_mode_definitions(
@@ -955,13 +956,15 @@ impl NativeToolRuntime {
             native.clear();
         }
         native.append(&mut direct);
-        native.extend(
-            self.registry
-                .definitions()
-                .iter()
-                .filter(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }))
-                .cloned(),
-        );
+        if !self.is_code_only() {
+            native.extend(
+                self.registry
+                    .definitions()
+                    .iter()
+                    .filter(|definition| matches!(definition, ToolDefinition::ToolSearch { .. }))
+                    .cloned(),
+            );
+        }
         native
     }
 

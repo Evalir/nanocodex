@@ -12,6 +12,7 @@ pub use nanocode_durability_core::SharedBlobStore;
 #[derive(Clone, Default)]
 pub struct ImageHistory {
     blobs: Option<SharedBlobStore>,
+    inlined: bool,
 }
 
 impl std::fmt::Debug for ImageHistory {
@@ -19,6 +20,7 @@ impl std::fmt::Debug for ImageHistory {
         formatter
             .debug_struct("ImageHistory")
             .field("blob_store", &self.blobs.is_some())
+            .field("inlined", &self.inlined)
             .finish()
     }
 }
@@ -28,6 +30,17 @@ impl ImageHistory {
     pub fn with_blob_store(mut self, store: SharedBlobStore) -> Self {
         self.blobs = Some(store);
         self
+    }
+
+    #[must_use]
+    pub const fn inlined(mut self) -> Self {
+        self.inlined = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_inlined(&self) -> bool {
+        self.inlined
     }
 
     pub async fn inline(&self, url: &str) -> Result<Option<String>, StoreError> {
@@ -43,7 +56,7 @@ impl ImageHistory {
     }
 
     pub async fn store(&self, url: &str) -> Result<Option<String>, StoreError> {
-        let Some(store) = &self.blobs else {
+        let Some(store) = self.blobs.as_ref().filter(|_| !self.inlined) else {
             return Ok(None);
         };
         Ok(BlobUrl::store_data_url(store.as_ref(), url)

@@ -457,6 +457,9 @@ impl LifecycleBackend for Owned {
     fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
         self.0.backend().cancel(key)
     }
+    fn end_after_tools(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        self.0.backend().end_after_tools(key)
+    }
     fn cancel_active(&self) -> BackendFuture<Result<()>> {
         self.0.backend().cancel_active()
     }

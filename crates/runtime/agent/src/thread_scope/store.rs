@@ -59,8 +59,8 @@ fn put(staged: &mut Staged, state_id: &str, records: &[StoreRecord]) -> Result<(
             continue;
         }
         let value = match value {
-            std::borrow::Cow::Borrowed(_) => Arc::clone(&record.value),
-            std::borrow::Cow::Owned(spliced) => Arc::from(spliced),
+            std::borrow::Cow::Borrowed(_) => record.value.clone(),
+            std::borrow::Cow::Owned(spliced) => spliced.into(),
         };
         staged.push(Record::Stored { key, value })?;
     }

@@ -440,6 +440,10 @@ const SESSION: Group = Group::new(&[
         .long("codex-orchestration")
         .env("NANOCODE_CODEX_ORCHESTRATION")
         .help("How Codex models call tools: code-mode (the default, as Codex CLI does) or direct"),
+    Argument::value("direct_tools", "TOOLS", Parser::Text)
+        .long("direct-tools")
+        .env("NANOCODE_DIRECT_TOOLS")
+        .help("Comma-separated tools to offer as direct tool calls as well as inside Code Mode's exec, such as Edit,Write so Claude models edit files without escaping them into JavaScript strings"),
     Argument::flag("no_codesign")
         .long("no-codesign")
         .env("NANOCODE_NO_CODESIGN")
@@ -626,15 +630,17 @@ const REMOTE: Group = Group::named(
         Argument::value("runner_connect", "WS_URL", Parser::Text)
             .long("runner-connect")
             .conflicts(&["runner_host"])
-            .help("Connect to a runner started with 'nanocode runner --listen'"),
+            .help("Dial a hand started with 'nanocode hand --listen ADDR'"),
         Argument::value("runner_host", "ADDR", Parser::SocketAddress)
             .long("runner-host")
-            .help("Listen for a runner started with 'nanocode runner --connect'"),
+            .help("Listen on a loopback address for a hand started with 'nanocode hand URL'"),
         Argument::value("runner_token", "RUNNER_TOKEN", Parser::Text)
             .long("runner-token")
             .env("NANOCODE_RUNNER_TOKEN")
             .hide_env_values()
-            .help("Shared secret authenticating the runner connection"),
+            .help(
+                "Shared credential. Required with --runner-connect. With --runner-host, the listener generates one if omitted",
+            ),
         Argument::value("runner_name", "RUNNER_NAME", Parser::Text)
             .long("runner-name")
             .help(
@@ -666,17 +672,17 @@ const HAND: Group = Group::named(
             .required_unless("listen")
             .conflicts(&["listen"])
             .help(
-                "Brain endpoint to dial, such as wss://<worker>/sessions/<name>/hands; the hand reconnects until the brain disconnects it",
+                "Brain WebSocket URL. With --runner-host or /hands listen, use the URL the brain prints",
             ),
         Argument::value("listen", "ADDR", Parser::SocketAddress)
             .long("listen")
-            .help("Listen on this loopback address for a brain to dial instead"),
+            .help("Listen on a loopback address for --runner-connect or /hands connect"),
         Argument::value("token", "TOKEN", Parser::Text)
             .long("token")
             .env("NANOCODE_RUNNER_TOKEN")
             .hide_env_values()
             .required()
-            .help("Shared secret presented to or required from the brain"),
+            .help("Use the same credential on the brain and the hand"),
         Argument::value("name", "NAME", Parser::Text)
             .long("name")
             .help("Hand name (defaults to this machine's host name)"),
@@ -974,6 +980,7 @@ pub struct SessionArgs {
     pub tool_output_token_limit: Option<u64>,
     pub lean_tool_arguments: bool,
     pub codex_orchestration: Option<CodexOrchestrationArg>,
+    pub direct_tools: Option<String>,
     pub no_codesign: bool,
     pub no_subagents: bool,
     pub subagents: bool,
@@ -1149,6 +1156,7 @@ impl SessionArgs {
             codex_orchestration: matches
                 .choice("codex_orchestration")
                 .map(|index| CodexOrchestrationArg::ALL[index]),
+            direct_tools: matches.text("direct_tools"),
             no_codesign: matches.flag("no_codesign"),
             no_subagents: matches.flag("no_subagents"),
             subagents: matches.flag("subagents"),
@@ -1199,6 +1207,7 @@ impl SessionArgs {
                 .or(root.tool_output_token_limit),
             lean_tool_arguments: self.lean_tool_arguments || root.lean_tool_arguments,
             codex_orchestration: self.codex_orchestration.or(root.codex_orchestration),
+            direct_tools: self.direct_tools.or(root.direct_tools),
             no_codesign: self.no_codesign || root.no_codesign,
             no_subagents: self.no_subagents || root.no_subagents,
             subagents: self.subagents || root.subagents,

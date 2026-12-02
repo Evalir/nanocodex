@@ -2,6 +2,7 @@ mod cancel;
 mod close;
 mod defaults;
 mod delegation;
+mod environment;
 mod notices;
 mod output;
 mod placement;
@@ -94,10 +95,11 @@ pub enum AntigravityMutation {
     StepsRepeat,
     SteerBoundaryPerProcess,
     RunSteeredMissing,
+    EnvironmentDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 35] = [
+    const ALL: [Self; 36] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -133,6 +135,7 @@ impl AntigravityMutation {
         Self::StepsRepeat,
         Self::SteerBoundaryPerProcess,
         Self::RunSteeredMissing,
+        Self::EnvironmentDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -178,6 +181,7 @@ impl AntigravityMutation {
             Self::StepsRepeat => "antigravity_steps_repeat",
             Self::SteerBoundaryPerProcess => "antigravity_steer_boundary_per_process",
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
+            Self::EnvironmentDropped => "antigravity_environment_dropped",
         }
     }
 
@@ -217,7 +221,8 @@ impl AntigravityMutation {
             | Self::OwnerIsConversation
             | Self::OutputKept
             | Self::LogRewritten
-            | Self::StepsRepeat => Production::None,
+            | Self::StepsRepeat
+            | Self::EnvironmentDropped => Production::None,
         }
     }
 
@@ -257,7 +262,8 @@ impl AntigravityMutation {
             | Self::CloseSkipped
             | Self::StepsRepeat
             | Self::SteerBoundaryPerProcess
-            | Self::RunSteeredMissing => Types::None,
+            | Self::RunSteeredMissing
+            | Self::EnvironmentDropped => Types::None,
         }
     }
 
@@ -271,6 +277,7 @@ impl AntigravityMutation {
             Self::OutputKept => ToolsMutation::OutputKept,
             Self::LogRewritten => ToolsMutation::LogRewritten,
             Self::StepsRepeat => ToolsMutation::StepsRepeat,
+            Self::EnvironmentDropped => ToolsMutation::EnvironmentDropped,
             _ => ToolsMutation::None,
         }
     }
@@ -1223,6 +1230,9 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (polls, errors) = output::simulate(seed, &mut digest);
     stats.output_polls += polls;
     wrong.extend(errors);
+    stats.cases += 1;
+    stats.epochs += 1;
+    wrong.extend(environment::simulate(seed));
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_agent_types::sim::mutate(Types::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);

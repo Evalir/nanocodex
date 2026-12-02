@@ -650,6 +650,7 @@ struct Driver {
     unsaved_results: HashSet<(String, String)>,
     deferred_writes: bool,
     committed_records: HashSet<String>,
+    committed: CommittedKeys,
     next_event: Option<u64>,
     sessions: Arc<Sessions>,
     commands: mpsc::Receiver<CommandRequest>,
@@ -833,6 +834,7 @@ impl Driver {
     }
 
     async fn handle_command(&mut self, command: Command) {
+        self.settle_committed();
         if matches!(self.ownership, Ownership::Unacquired(_))
             && !matches!(
                 command,
@@ -1727,6 +1729,7 @@ impl Driver {
             }
         };
         self.committed_records.clear();
+        self.committed = CommittedKeys::default();
         self.preview = None;
         if let Some(format) = self.state_format {
             state.write_format(format)?;
@@ -2730,6 +2733,17 @@ impl Driver {
         self.persist_settling(next, Settle::Durable).await
     }
 
+    /// Moves the keys the last command noted into the compact committed set. The mutation keeps
+    /// them as strings, as every session did before.
+    fn settle_committed(&mut self) {
+        if crate::sim::mutated(crate::sim::Mutation::CommittedKeysOwned) {
+            return;
+        }
+        for key in self.committed_records.drain() {
+            self.committed.insert(key);
+        }
+    }
+
     async fn persist_settling(
         &mut self,
         mut next: DurableState,
@@ -2781,8 +2795,10 @@ impl Driver {
         if self.terminal_receipt_limit.is_none() {
             next.seal_receipts()?;
         }
-        let committed = &self.committed_records;
-        let records = next.stage_records_unless(&|key| committed.contains(key));
+        self.settle_committed();
+        let (committed, noted) = (&self.committed, &self.committed_records);
+        let records =
+            next.stage_records_unless(&|key| committed.contains(key) || noted.contains(key));
         if let Some(session) = next.session_mut() {
             session.touch();
         }
@@ -2886,6 +2902,7 @@ impl Driver {
         };
         self.committed_records
             .extend(records.into_iter().map(|record| record.key));
+        self.settle_committed();
         if !assigned.is_empty() {
             self.next_event = Some(assigned.end);
         }
@@ -3383,6 +3400,7 @@ impl DurableSession {
             unsaved_results: HashSet::new(),
             deferred_writes: false,
             committed_records: HashSet::new(),
+            committed: CommittedKeys::default(),
             next_event: None,
             sessions: Arc::clone(&store.sessions),
             commands: receiver,
@@ -3505,6 +3523,11 @@ impl DurableSession {
     #[must_use]
     pub fn shared_store(&self) -> SharedStore {
         self.store.clone()
+    }
+
+    #[must_use]
+    pub fn facts_only(&self) -> bool {
+        StateStore::facts_only(&self.store)
     }
 
     #[must_use]
@@ -4826,4 +4849,49 @@ fn spawn_driver(mut driver: Driver) -> Result<()> {
 
 fn spawned(record: &crate::SessionRecord) -> bool {
     record.lineage.origin == nanocode_agent_core::Origin::Subagent
+}
+
+/// The record keys a session knows are committed. A content key (a short prefix, a colon and 64
+/// hex digits, such as c: or b3:) keeps the first 128 bits of its hash under its prefix, any other
+/// key its string: a long conversation commits tens of thousands of records, and each key string
+/// costs several times those 16 bytes.
+#[derive(Default)]
+struct CommittedKeys {
+    hashes: Vec<(String, HashSet<u128>)>,
+    others: HashSet<String>,
+}
+
+impl CommittedKeys {
+    fn hash(key: &str) -> Option<(&str, u128)> {
+        let (prefix, hex) = key.rsplit_once(':')?;
+        if hex.len() != 64 || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        Some((prefix, u128::from_str_radix(&hex[..32], 16).ok()?))
+    }
+
+    fn insert(&mut self, key: String) {
+        let Some((prefix, hash)) = Self::hash(&key) else {
+            self.others.insert(key);
+            return;
+        };
+        match self.hashes.iter_mut().find(|(kept, _)| kept == prefix) {
+            Some((_, hashes)) => {
+                hashes.insert(hash);
+            }
+            None => self
+                .hashes
+                .push((prefix.to_owned(), HashSet::from([hash]))),
+        }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        match Self::hash(key) {
+            Some((prefix, hash)) => self
+                .hashes
+                .iter()
+                .any(|(kept, hashes)| kept == prefix && hashes.contains(&hash)),
+            None => self.others.contains(key),
+        }
+    }
 }

@@ -1,16 +1,10 @@
 use super::*;
 use crate::MessageView;
 use crate::durability::{ClaudeDecision, ClaudeFacts, ClaudeFold};
-use nanocode_durability::facts::{
-    Decision, EffectResult, Fact, Intent, IntentTarget, ModelOut, OwnedFact,
-};
+use nanocode_durability::facts::{EffectResult, Fact, Intent, IntentTarget, ModelOut};
 
 fn raw(value: &impl Serialize) -> Result<Box<serde_json::value::RawValue>> {
     serde_json::value::to_raw_value(value).map_err(provider_error)
-}
-
-fn decided(decision: ClaudeDecision) -> OwnedFact<ClaudeDecision> {
-    Fact::Decision(Decision::Backend(decision))
 }
 
 fn tool_results(message: &Message) -> impl Iterator<Item = (&str, &ContentBlock)> {
@@ -90,6 +84,10 @@ impl State {
         self.policy.as_deref()?.facts()
     }
 
+    pub(super) fn archives_compacted(&self) -> bool {
+        self.facts().is_none_or(|facts| !facts.facts_only())
+    }
+
     fn tool_result_tokens_bound(&self) -> u64 {
         self.tool_result_tokens
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get)
@@ -97,7 +95,8 @@ impl State {
 
     pub(super) async fn sync_facts(
         &self,
-        template: &MessagesRequest,
+        turn: &str,
+        (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
         carried: (Option<&str>, Option<&str>),
         messages: &[HistoryMessage],
     ) -> Result<()> {
@@ -106,45 +105,65 @@ impl State {
         };
         let tokens = self.tool_result_tokens_bound();
         let template = folded_template(template);
+        let rendering = match facts.facts_only() {
+            true => Some(crate::durability::Rendering {
+                policy: self.render_policy(),
+                wire_profile: wire_profile.cloned().ok_or_else(|| {
+                    provider_error("a facts-only Claude session renders from a frozen wire profile")
+                })?,
+            }),
+            false => None,
+        };
         let (container, previous_message_id) = carried;
         let diagnosed = template.diagnostics.is_some();
         let carried = (
             container.map(str::to_owned),
             previous_message_id.map(str::to_owned),
         );
-        let (stale, uncarried, template, indexed) = facts
+        let (stale, uncarried, template, indexed, rendering) = facts
             .read(move |fold| {
                 let (container, previous_message_id) = carried;
                 (
-                    fold.template() != Some((&template, tokens)),
+                    fold.template() != Some((&template, tokens))
+                        || fold.rendering() != rendering.as_ref(),
                     fold.container() != container.as_deref()
                         || (diagnosed
                             && fold.previous_message_id() != previous_message_id.as_deref()),
                     template,
                     fold.indexed(),
+                    rendering,
                 )
             })
             .await?;
-        let indexes =
-            self.memory_budget.is_some() && crate::formats::writes(crate::formats::INDEXED_FOLD);
+        let indexes = !facts.facts_only()
+            && self.memory_budget.is_some()
+            && crate::formats::writes(crate::formats::INDEXED_FOLD);
         if indexes && !indexed {
-            facts.commit(decided(ClaudeDecision::Indexed)).await?;
+            facts.decide(turn, ClaudeDecision::Indexed).await?;
         }
         if stale {
-            let decision = ClaudeDecision::Template {
-                request: template,
-                tool_result_tokens: tokens,
+            let decision = match rendering {
+                Some(rendering) => ClaudeDecision::Rendering {
+                    request: template,
+                    tool_result_tokens: tokens,
+                    policy: rendering.policy,
+                    wire_profile: rendering.wire_profile,
+                },
+                None => ClaudeDecision::Template {
+                    request: template,
+                    tool_result_tokens: tokens,
+                },
             };
-            facts.commit(decided(decision)).await?;
+            facts.decide(turn, decision).await?;
         }
         if uncarried {
             let decision = ClaudeDecision::Carried {
                 container: container.map(str::to_owned),
                 previous_message_id: previous_message_id.map(str::to_owned),
             };
-            facts.commit(decided(decision)).await?;
+            facts.decide(turn, decision).await?;
         }
-        self.render_facts(facts, messages).await?;
+        self.render_facts(turn, facts, messages).await?;
         let wires = messages
             .iter()
             .map(HistoryMessage::wire)
@@ -156,7 +175,7 @@ impl State {
             .take_while(|(synced, wire)| synced == wire)
             .count();
         if indexes || indexed {
-            self.splice_indexed(facts, known, &messages[known..])
+            self.splice_indexed(turn, facts, known, &messages[known..])
                 .await?;
             return facts.put_synced(wires).await;
         }
@@ -169,11 +188,16 @@ impl State {
             .map(HistoryMessage::view)
             .collect::<Vec<_>>();
         Self::unload_stored(loaded);
-        self.splice_facts(facts, known, live).await?;
+        self.splice_facts(turn, facts, known, live).await?;
         facts.put_synced(wires).await
     }
 
-    async fn render_facts(&self, facts: &ClaudeFacts, messages: &[HistoryMessage]) -> Result<()> {
+    async fn render_facts(
+        &self,
+        turn: &str,
+        facts: &ClaudeFacts,
+        messages: &[HistoryMessage],
+    ) -> Result<()> {
         let (unrendered, at) = facts
             .read(|fold| (fold.unrendered(), fold.messages_len()))
             .await?;
@@ -189,7 +213,7 @@ impl State {
         for id in unrendered {
             if let Some((_, block)) = tool_results(&results).find(|(result, _)| *result == id) {
                 facts
-                    .commit(decided(ClaudeDecision::Rendered(block.clone())))
+                    .decide(turn, ClaudeDecision::Rendered(block.clone()))
                     .await?;
             }
         }
@@ -198,6 +222,7 @@ impl State {
 
     async fn splice_facts(
         &self,
+        turn: &str,
         facts: &ClaudeFacts,
         known: usize,
         live: Vec<MessageView<'static>>,
@@ -213,19 +238,39 @@ impl State {
             })
             .await?;
         if prefix == folded && !open {
+            let admits = facts.facts_only();
             for message in live.into_iter().skip(prefix) {
                 let (queued, message) = facts
                     .read(move |fold| {
-                        let queued = fold.queued().position(|queued| *queued == *message);
+                        let queued = match admits {
+                            true => fold.admits(&message),
+                            false => fold
+                                .queued()
+                                .position(|queued| *queued == *message)
+                                .map(|input| (input, 0..message.content.len())),
+                        };
                         (queued, message)
                     })
                     .await?;
-                let decision = match queued.map(u32::try_from).transpose() {
-                    Ok(Some(input)) => ClaudeDecision::Admitted { input },
-                    Ok(None) => ClaudeDecision::Message(owned(message)),
-                    Err(_) => return Err(provider_error("queued inputs outgrow u32")),
+                let decision = match queued {
+                    Some((input, within)) => {
+                        let input = u32::try_from(input)
+                            .map_err(|_| provider_error("queued inputs outgrow u32"))?;
+                        let mut message = owned(message);
+                        let after = message.content.split_off(within.end);
+                        message.content.truncate(within.start);
+                        match (message.content.is_empty(), after.is_empty()) {
+                            (true, true) => ClaudeDecision::Admitted { input },
+                            _ => ClaudeDecision::Admit {
+                                input,
+                                before: message.content,
+                                after,
+                            },
+                        }
+                    }
+                    None => ClaudeDecision::Message(owned(message)),
                 };
-                facts.commit(decided(decision)).await?;
+                facts.decide(turn, decision).await?;
             }
             return Ok(());
         }
@@ -240,7 +285,7 @@ impl State {
                 live.split_off(prefix).into_iter().map(owned).collect()
             },
         };
-        facts.commit(decided(decision)).await.map(drop)
+        facts.decide(turn, decision).await.map(drop)
     }
 
     async fn typed_messages(&self, messages: &[HistoryMessage]) -> Result<Vec<Message>> {
@@ -293,11 +338,21 @@ impl State {
         let original = message
             .paged_original()
             .expect("a message that reaches the wire uncleared is paged");
-        let loaded = policy
+        let loaded = match policy
             .load_records(vec![nanocode_durability::EncodedPayload::from_key(
                 &original,
             )])
-            .await?;
+            .await
+        {
+            Ok(loaded) => loaded,
+            Err(error) if missing_record(&error) => {
+                let (_, cleared) = message
+                    .paged_parts()
+                    .expect("a paged message holds its cleared form");
+                return Ok(crate::MessageDigests::of(&cleared));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let [record] =
             <[nanocode_durability::EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
                 durable::recovery_error(format!(
@@ -311,6 +366,7 @@ impl State {
 
     async fn splice_indexed(
         &self,
+        turn: &str,
         facts: &ClaudeFacts,
         known: usize,
         messages: &[HistoryMessage],
@@ -346,7 +402,7 @@ impl State {
                     Ok(None) => ClaudeDecision::Message(message),
                     Err(_) => return Err(provider_error("queued inputs outgrow u32")),
                 };
-                facts.commit(decided(decision)).await?;
+                facts.decide(turn, decision).await?;
             }
             return Ok(());
         }
@@ -364,7 +420,7 @@ impl State {
                 to: index(run.folded.end)?,
                 messages: self.typed_messages(&messages[run.live]).await?,
             };
-            facts.commit(decided(decision)).await?;
+            facts.decide(turn, decision).await?;
         }
         Ok(())
     }
@@ -419,13 +475,13 @@ impl State {
         retained: usize,
         response: &crate::MessageResponse,
     ) -> Result<()> {
-        let Some(facts) = self.facts() else {
+        let Some(facts) = self.facts().filter(|facts| !facts.facts_only()) else {
             return Ok(());
         };
         let retained =
             u32::try_from(retained).map_err(|_| provider_error("a compaction outgrows u32"))?;
         facts
-            .commit(decided(ClaudeDecision::Compacting { retained }))
+            .decide(turn, ClaudeDecision::Compacting { retained })
             .await?;
         let fact = Fact::ModelOut(ModelOut {
             turn: turn.to_owned(),
@@ -433,6 +489,34 @@ impl State {
             content: None,
         });
         facts.commit(fact).await.map(drop)
+    }
+
+    pub(super) async fn fact_compacted(
+        &self,
+        turn: &str,
+        response: &crate::MessageResponse,
+        replacement: &[HistoryMessage],
+        (container, rapid): (Option<&str>, u8),
+    ) -> Result<()> {
+        let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
+            return Ok(());
+        };
+        let lasting = facts.read(move |fold| fold.lasting(rapid)).await?;
+        let decision = ClaudeDecision::Compacted {
+            messages: self.typed_messages(replacement).await?,
+            container: container.map(str::to_owned),
+            lasting: Box::new(lasting),
+        };
+        facts.decide(turn, decision).await?;
+        let fact = Fact::ModelOut(ModelOut {
+            turn: turn.to_owned(),
+            response: raw(response)?,
+            content: None,
+        });
+        facts.commit(fact).await?;
+        facts
+            .put_synced(replacement.iter().map(HistoryMessage::wire).collect())
+            .await
     }
 
     pub(super) async fn abandoned(&self, id: &str) -> Result<Option<ContentBlock>> {
@@ -468,6 +552,26 @@ impl State {
         Ok(result)
     }
 
+    pub(super) async fn unanswered_intent(&self, id: &str) -> Result<bool> {
+        let Some(facts) = self.facts().filter(|facts| {
+            facts.facts_only()
+                && (!facts.reconciles()
+                    || crate::sim::mutated(crate::sim::Mutation::FactsReconcileIgnored))
+        }) else {
+            return Ok(false);
+        };
+        if crate::sim::mutated(crate::sim::Mutation::FactsRedispatches) {
+            return Ok(false);
+        }
+        let id = id.to_owned();
+        facts
+            .read(move |fold| {
+                fold.open_call(&id)
+                    .is_some_and(|call| call.intended && !call.output)
+            })
+            .await
+    }
+
     pub(super) async fn settled_fact(&self, id: &str) -> Result<Option<ContentBlock>> {
         let Some(facts) = self.facts() else {
             return Ok(None);
@@ -484,11 +588,15 @@ impl State {
                 let id = id.to_owned();
                 move |fold| {
                     fold.open_call(&id)
-                        .filter(|call| !call.intended)
-                        .map(|call| (call.block, call.name.to_owned()))
+                        .map(|call| (call.block, call.name.to_owned(), call.intended, call.output))
                 }
             })
             .await?;
+        let open = match open {
+            Some((_, _, true, false)) if facts.facts_only() => return Ok(()),
+            Some((block, tool, false, _)) => Some((block, tool)),
+            Some(_) | None => None,
+        };
         let Some((block, tool)) = open else {
             return Err(durable::recovery_error(
                 "the Claude fact log holds no open call for a tool about to run",
@@ -533,4 +641,21 @@ impl State {
         });
         facts.commit(fact).await.map(drop)
     }
+}
+
+pub(super) fn missing_record(error: &NanocodeError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if matches!(
+            error.downcast_ref::<nanocode_durability_core::Error>(),
+            Some(nanocode_durability_core::Error::MissingPayload {
+                part: nanocode_durability_core::PayloadPart::Record,
+                ..
+            })
+        ) {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }

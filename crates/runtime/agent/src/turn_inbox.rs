@@ -646,7 +646,7 @@ fn rewritten(
     }
     fields.insert("offset".into(), Value::from(offset));
     let mut event = event.clone();
-    event.payload = Arc::from(serde_json::value::to_raw_value(&fields)?);
+    event.payload = serde_json::value::to_raw_value(&fields)?.into();
     Ok(event)
 }
 

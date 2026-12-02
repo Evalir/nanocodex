@@ -4,8 +4,8 @@ use nanocode_process_contracts::{FileHost, ShellExecutor};
 use nanocode_tool_contracts::Tool;
 use nanocode_tool_host::embedded::HostFuture;
 use nanocode_tool_host::{
-    CodeModeToolPolicy, FileAccess, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
-    Tools, ToolsBuildError, WorkspaceToolRouting,
+    CodeModeToolPolicy, FileAccess, SessionEnvironment, ToolContext, ToolDefinition, ToolInput,
+    ToolOutput, ToolResult, Tools, ToolsBuildError, WorkspaceToolRouting,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -100,6 +100,7 @@ impl Tool for AgyTool {
         Box::pin(async move {
             let args: Value = input.decode_json()?;
             let session = context.session_id();
+            let environment = SessionEnvironment::new(session, context.root_session_id());
             let scope = Origin {
                 context: context
                     .host_context()
@@ -109,7 +110,7 @@ impl Tool for AgyTool {
             };
             let output = scope
                 .scope(async {
-                    match self.engine.run(session, self.name, &args).await {
+                    match self.engine.run(&environment, self.name, &args).await {
                         Ok(text) => ToolOutput::text(text),
                         Err(error) => ToolOutput::error(error),
                     }

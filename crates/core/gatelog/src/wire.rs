@@ -1,0 +1,852 @@
+use std::fmt;
+
+use nanocode_digest::{BLAKE3_OUTPUT_BYTES, blake3, xxh64};
+
+use crate::dictionary::{self, Codec};
+use crate::formats::VERSION;
+use crate::sim::{self, Mutation};
+
+pub const VARINT_MAX: usize = 10;
+pub const CHECK_BYTES: usize = 8;
+pub const HASH_BYTES: usize = BLAKE3_OUTPUT_BYTES;
+pub const ID_BYTES: usize = 16;
+const GATE_FIXED: usize = 2;
+const GATE_VARINTS: usize = 6;
+pub const GATE_ENVELOPE_MAX: usize = GATE_FIXED + GATE_VARINTS * VARINT_MAX + CHECK_BYTES;
+pub const ENTRY_HEADER_MAX: usize = 1 + VARINT_MAX;
+pub const CHUNK_ENVELOPE: usize = HASH_BYTES + VARINT_MAX;
+const SESSION_KEY_BYTES: usize = 8;
+const KIND_BITS: u8 = 0b11;
+const COMPRESSED: u8 = 1 << 2;
+const CHUNKED: u8 = 1 << 3;
+const FLAGS_KNOWN: u8 = KIND_BITS | COMPRESSED | CHUNKED;
+const VARINT_PAYLOAD_BITS: u32 = 7;
+const VARINT_MORE: u8 = 1 << VARINT_PAYLOAD_BITS;
+const VARINT_LOW: u64 = (1 << VARINT_PAYLOAD_BITS) - 1;
+
+pub type Hash = [u8; HASH_BYTES];
+pub type ClientId = [u8; ID_BYTES];
+
+macro_rules! tags {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            #[must_use]
+            pub const fn byte(self) -> u8 {
+                self as u8
+            }
+
+            #[must_use]
+            pub fn from_byte(byte: u8) -> Option<Self> {
+                Self::ALL.get(usize::from(byte)).copied()
+            }
+        }
+    };
+}
+
+tags!(Kind {
+    Effect,
+    Reply,
+    Compaction,
+    AtRisk
+});
+tags!(InputClass {
+    Prompt,
+    Steer,
+    Edit,
+    Harness,
+    AgentMessage
+});
+tags!(Status {
+    Ok,
+    Error,
+    Unknown,
+    NotRun
+});
+tags!(ValueKind { Time, Id, Route });
+tags!(Outcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChunkRef {
+    pub hash: Hash,
+    pub len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    Inline(Vec<u8>),
+    Chunks {
+        total: u64,
+        chunks: Vec<ChunkRef>,
+    },
+    Same {
+        seq: u64,
+        entry: u64,
+    },
+    Workspace {
+        manifest: Hash,
+        path: String,
+        hash: Hash,
+        len: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    Text(String),
+    ToolUse {
+        id: String,
+        tool: u64,
+        input: Vec<u8>,
+    },
+    Thinking {
+        text: String,
+        signature: Vec<u8>,
+    },
+    Redacted(Vec<u8>),
+    Native(Vec<u8>),
+    Retrieve(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Input {
+        class: InputClass,
+        id: ClientId,
+        content: Content,
+    },
+    Output {
+        call: u64,
+        blocks: Vec<Block>,
+    },
+    Result {
+        call: u64,
+        block: u64,
+        status: Status,
+        content: Content,
+    },
+    Template(Hash),
+    Value {
+        what: ValueKind,
+        bytes: Vec<u8>,
+    },
+    Summary(Content),
+    Seen(Vec<(u64, ClientId)>),
+    Close(Outcome),
+}
+
+const INPUT: u8 = 0x01;
+const OUTPUT: u8 = 0x02;
+const RESULT: u8 = 0x03;
+const TEMPLATE: u8 = 0x04;
+const VALUE: u8 = 0x05;
+const SUMMARY: u8 = 0x06;
+const SEEN: u8 = 0x07;
+const CLOSE: u8 = 0x08;
+
+const TEXT: u8 = 0x01;
+const TOOL_USE: u8 = 0x02;
+const THINKING: u8 = 0x03;
+const REDACTED: u8 = 0x04;
+const NATIVE: u8 = 0x05;
+const RETRIEVE: u8 = 0x06;
+
+const INLINE: u8 = 0x00;
+const CHUNKS: u8 = 0x01;
+const SAME: u8 = 0x02;
+const WORKSPACE: u8 = 0x03;
+
+impl Content {
+    #[must_use]
+    pub const fn payload_len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Chunks { chunks, .. } => chunks.len() * HASH_BYTES,
+            Self::Same { .. } => 0,
+            Self::Workspace { path, .. } => 2 * HASH_BYTES + path.len(),
+        }
+    }
+
+    #[must_use]
+    pub const fn bytes_len(&self) -> Option<u64> {
+        match self {
+            Self::Inline(bytes) => Some(bytes.len() as u64),
+            Self::Chunks { total, .. } => Some(*total),
+            Self::Workspace { len, .. } => Some(*len),
+            Self::Same { .. } => None,
+        }
+    }
+}
+
+impl Block {
+    #[must_use]
+    pub const fn payload_len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::ToolUse { id, input, .. } => id.len() + input.len(),
+            Self::Thinking { text, signature } => text.len() + signature.len(),
+            Self::Redacted(bytes) | Self::Native(bytes) | Self::Retrieve(bytes) => bytes.len(),
+        }
+    }
+}
+
+impl Entry {
+    #[must_use]
+    pub fn payload_len(&self) -> usize {
+        match self {
+            Self::Input { content, .. } => ID_BYTES + content.payload_len(),
+            Self::Output { blocks, .. } => blocks.iter().map(Block::payload_len).sum(),
+            Self::Result { content, .. } | Self::Summary(content) => content.payload_len(),
+            Self::Template(_) => HASH_BYTES,
+            Self::Value { bytes, .. } => bytes.len(),
+            Self::Seen(ids) => ids
+                .iter()
+                .map(|(turn, _)| {
+                    let mut turn_bytes = Vec::new();
+                    put_var(&mut turn_bytes, *turn);
+                    turn_bytes.len() + ID_BYTES
+                })
+                .sum(),
+            Self::Close(_) => 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn content(&self) -> Option<&Content> {
+        match self {
+            Self::Input { content, .. } | Self::Result { content, .. } | Self::Summary(content) => {
+                Some(content)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub kind: Kind,
+    pub epoch: u64,
+    pub seq: u64,
+    pub turn: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkRow {
+    pub hash: Hash,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encoded {
+    pub header: Header,
+    pub bytes: Vec<u8>,
+    pub chunks: Vec<ChunkRow>,
+    pub plain: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decoded {
+    pub header: Header,
+    pub entries: Vec<Entry>,
+    pub compressed: Option<u64>,
+    pub chunked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireError {
+    Truncated,
+    Version(u8),
+    Flags(u8),
+    Tag { what: &'static str, byte: u8 },
+    Utf8,
+    Trailing(usize),
+    Checksum { stored: u64, computed: u64 },
+    Dictionary(u64),
+    Length { declared: u64, actual: u64 },
+    Codec(String),
+    ChunkHash,
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("gate record is truncated"),
+            Self::Version(version) => write!(f, "gate record version {version} is not {VERSION}"),
+            Self::Flags(flags) => write!(f, "gate record flags {flags:#04x} are unknown"),
+            Self::Tag { what, byte } => write!(f, "unknown {what} tag {byte:#04x}"),
+            Self::Utf8 => f.write_str("gate text is not UTF-8"),
+            Self::Trailing(bytes) => write!(f, "{bytes} bytes follow the gate record"),
+            Self::Checksum { stored, computed } => {
+                write!(f, "gate check {stored:#018x} is not {computed:#018x}")
+            }
+            Self::Dictionary(id) => write!(f, "gate dictionary {id} is not shipped"),
+            Self::Length { declared, actual } => {
+                write!(f, "gate length {actual} is not the declared {declared}")
+            }
+            Self::Codec(error) => write!(f, "gate body does not decompress: {error}"),
+            Self::ChunkHash => f.write_str("chunk row body does not match its hash"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+#[must_use]
+pub fn session_key(session: &str) -> u64 {
+    let hash = blake3(session.as_bytes());
+    let mut key = [0; SESSION_KEY_BYTES];
+    key.copy_from_slice(&hash.as_bytes()[..SESSION_KEY_BYTES]);
+    u64::from_le_bytes(key)
+}
+
+pub fn put_var(out: &mut Vec<u8>, mut value: u64) {
+    while value > VARINT_LOW {
+        out.push((value & VARINT_LOW) as u8 | VARINT_MORE);
+        value >>= VARINT_PAYLOAD_BITS;
+    }
+    out.push(value as u8);
+}
+
+#[must_use]
+pub const fn var_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value > VARINT_LOW {
+        value >>= VARINT_PAYLOAD_BITS;
+        len += 1;
+    }
+    len
+}
+
+pub(crate) fn take_var(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0_u64;
+    let mut shift = 0;
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if shift >= u64::BITS {
+            return None;
+        }
+        value |= u64::from(byte & VARINT_LOW as u8) << shift;
+        if byte & VARINT_MORE == 0 {
+            return Some(value);
+        }
+        shift += VARINT_PAYLOAD_BITS;
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_var(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn put_content(out: &mut Vec<u8>, content: &Content) {
+    match content {
+        Content::Inline(bytes) => {
+            out.push(INLINE);
+            put_bytes(out, bytes);
+        }
+        Content::Chunks { total, chunks } => {
+            out.push(CHUNKS);
+            put_var(out, *total);
+            put_var(out, chunks.len() as u64);
+            for chunk in chunks {
+                out.extend_from_slice(&chunk.hash);
+                put_var(out, chunk.len);
+            }
+        }
+        Content::Same { seq, entry } => {
+            out.push(SAME);
+            put_var(out, *seq);
+            put_var(out, *entry);
+        }
+        Content::Workspace {
+            manifest,
+            path,
+            hash,
+            len,
+        } => {
+            out.push(WORKSPACE);
+            out.extend_from_slice(manifest);
+            put_bytes(out, path.as_bytes());
+            out.extend_from_slice(hash);
+            put_var(out, *len);
+        }
+    }
+}
+
+fn put_block(out: &mut Vec<u8>, block: &Block) {
+    match block {
+        Block::Text(text) => {
+            out.push(TEXT);
+            put_bytes(out, text.as_bytes());
+        }
+        Block::ToolUse { id, tool, input } => {
+            out.push(TOOL_USE);
+            put_bytes(out, id.as_bytes());
+            put_var(out, *tool);
+            put_bytes(out, input);
+        }
+        Block::Thinking { text, signature } => {
+            out.push(THINKING);
+            put_bytes(out, text.as_bytes());
+            put_bytes(out, signature);
+        }
+        Block::Redacted(bytes) => {
+            out.push(REDACTED);
+            put_bytes(out, bytes);
+        }
+        Block::Native(bytes) => {
+            out.push(NATIVE);
+            put_bytes(out, bytes);
+        }
+        Block::Retrieve(bytes) => {
+            out.push(RETRIEVE);
+            put_bytes(out, bytes);
+        }
+    }
+}
+
+fn put_payload(out: &mut Vec<u8>, entry: &Entry) -> u8 {
+    match entry {
+        Entry::Input { class, id, content } => {
+            out.push(class.byte());
+            out.extend_from_slice(id);
+            put_content(out, content);
+            INPUT
+        }
+        Entry::Output { call, blocks } => {
+            put_var(out, *call);
+            put_var(out, blocks.len() as u64);
+            for block in blocks {
+                put_block(out, block);
+            }
+            OUTPUT
+        }
+        Entry::Result {
+            call,
+            block,
+            status,
+            content,
+        } => {
+            put_var(out, *call);
+            put_var(out, *block);
+            out.push(status.byte());
+            put_content(out, content);
+            RESULT
+        }
+        Entry::Template(digest) => {
+            out.extend_from_slice(digest);
+            TEMPLATE
+        }
+        Entry::Value { what, bytes } => {
+            out.push(what.byte());
+            put_bytes(out, bytes);
+            VALUE
+        }
+        Entry::Summary(content) => {
+            put_content(out, content);
+            SUMMARY
+        }
+        Entry::Seen(ids) => {
+            put_var(out, ids.len() as u64);
+            for (turn, id) in ids {
+                put_var(out, *turn);
+                out.extend_from_slice(id);
+            }
+            SEEN
+        }
+        Entry::Close(outcome) => {
+            out.push(outcome.byte());
+            CLOSE
+        }
+    }
+}
+
+pub fn put_entry(out: &mut Vec<u8>, scratch: &mut Vec<u8>, entry: &Entry) {
+    scratch.clear();
+    let kind = put_payload(scratch, entry);
+    out.push(kind);
+    put_bytes(out, scratch);
+}
+
+#[must_use]
+pub fn entries_body(entries: &[Entry]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut scratch = Vec::new();
+    for entry in entries {
+        put_entry(&mut body, &mut scratch, entry);
+    }
+    body
+}
+
+pub fn encode(
+    session_key: u64,
+    header: Header,
+    entries: &[Entry],
+    chunks: Vec<ChunkRow>,
+    codec: Codec,
+) -> Result<Encoded, WireError> {
+    let plain = entries_body(entries);
+    let mut flags = header.kind.byte();
+    if !chunks.is_empty() {
+        flags |= CHUNKED;
+    }
+    let (body, dictionary) = match codec {
+        Codec::Plain => (plain.clone(), None),
+        Codec::Zstd { level, dictionary } => {
+            flags |= COMPRESSED;
+            let frame =
+                nanocode_zstd::compress_with_dictionary(&plain, dictionary.bytes(), level.get())
+                    .map_err(|error| WireError::Codec(error.to_string()))?;
+            (frame, Some(dictionary.id()))
+        }
+    };
+    let chunks = match codec {
+        Codec::Plain => chunks,
+        Codec::Zstd { level, dictionary } => chunks
+            .into_iter()
+            .map(|row| {
+                nanocode_zstd::compress_with_dictionary(&row.body, dictionary.bytes(), level.get())
+                    .map(|body| ChunkRow {
+                        hash: row.hash,
+                        body,
+                    })
+                    .map_err(|error| WireError::Codec(error.to_string()))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + body.len());
+    bytes.push(VERSION);
+    bytes.push(flags);
+    put_var(&mut bytes, header.epoch);
+    put_var(&mut bytes, header.seq);
+    put_var(&mut bytes, header.turn);
+    if let Some(id) = dictionary {
+        put_var(&mut bytes, id);
+    }
+    put_var(&mut bytes, plain.len() as u64);
+    put_var(&mut bytes, body.len() as u64);
+    bytes.extend_from_slice(&body);
+    let check = xxh64(&bytes, session_key);
+    bytes.extend_from_slice(&check.to_le_bytes());
+    Ok(Encoded {
+        header,
+        bytes,
+        chunks,
+        plain: plain.len(),
+    })
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn u8(&mut self) -> Result<u8, WireError> {
+        let byte = *self.bytes.get(self.at).ok_or(WireError::Truncated)?;
+        self.at += 1;
+        Ok(byte)
+    }
+
+    fn var(&mut self) -> Result<u64, WireError> {
+        let mut value = 0_u64;
+        for index in 0..VARINT_MAX {
+            let byte = self.u8()?;
+            value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
+            if byte & VARINT_MORE == 0 {
+                return Ok(value);
+            }
+        }
+        Err(WireError::Tag {
+            what: "varint",
+            byte: VARINT_MORE,
+        })
+    }
+
+    fn take(&mut self, len: u64) -> Result<&'a [u8], WireError> {
+        let len = usize::try_from(len).map_err(|_| WireError::Truncated)?;
+        let end = self.at.checked_add(len).ok_or(WireError::Truncated)?;
+        let bytes = self.bytes.get(self.at..end).ok_or(WireError::Truncated)?;
+        self.at = end;
+        Ok(bytes)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let mut array = [0; N];
+        array.copy_from_slice(self.take(N as u64)?);
+        Ok(array)
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], WireError> {
+        let len = self.var()?;
+        self.take(len)
+    }
+
+    fn text(&mut self) -> Result<String, WireError> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| WireError::Utf8)
+    }
+
+    fn tag<T>(&mut self, what: &'static str, parse: fn(u8) -> Option<T>) -> Result<T, WireError> {
+        let byte = self.u8()?;
+        parse(byte).ok_or(WireError::Tag { what, byte })
+    }
+
+    const fn rest(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    const fn done(&self) -> Result<(), WireError> {
+        match self.rest() {
+            0 => Ok(()),
+            rest => Err(WireError::Trailing(rest)),
+        }
+    }
+}
+
+fn content(reader: &mut Reader<'_>) -> Result<Content, WireError> {
+    match reader.u8()? {
+        INLINE => Ok(Content::Inline(reader.bytes()?.to_vec())),
+        CHUNKS => {
+            let total = reader.var()?;
+            let count = reader.var()?;
+            let mut chunks = Vec::new();
+            for _ in 0..count {
+                let hash = reader.array()?;
+                let len = reader.var()?;
+                chunks.push(ChunkRef { hash, len });
+            }
+            let sum: u64 = chunks.iter().map(|chunk| chunk.len).sum();
+            if sum != total {
+                return Err(WireError::Length {
+                    declared: total,
+                    actual: sum,
+                });
+            }
+            Ok(Content::Chunks { total, chunks })
+        }
+        SAME => Ok(Content::Same {
+            seq: reader.var()?,
+            entry: reader.var()?,
+        }),
+        WORKSPACE => Ok(Content::Workspace {
+            manifest: reader.array()?,
+            path: reader.text()?,
+            hash: reader.array()?,
+            len: reader.var()?,
+        }),
+        byte => Err(WireError::Tag {
+            what: "content",
+            byte,
+        }),
+    }
+}
+
+fn block(reader: &mut Reader<'_>) -> Result<Block, WireError> {
+    match reader.u8()? {
+        TEXT => Ok(Block::Text(reader.text()?)),
+        TOOL_USE => Ok(Block::ToolUse {
+            id: reader.text()?,
+            tool: reader.var()?,
+            input: reader.bytes()?.to_vec(),
+        }),
+        THINKING => Ok(Block::Thinking {
+            text: reader.text()?,
+            signature: reader.bytes()?.to_vec(),
+        }),
+        REDACTED => Ok(Block::Redacted(reader.bytes()?.to_vec())),
+        NATIVE => Ok(Block::Native(reader.bytes()?.to_vec())),
+        RETRIEVE => Ok(Block::Retrieve(reader.bytes()?.to_vec())),
+        byte => Err(WireError::Tag {
+            what: "block",
+            byte,
+        }),
+    }
+}
+
+fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
+    let entry = match kind {
+        INPUT => Entry::Input {
+            class: reader.tag("input class", InputClass::from_byte)?,
+            id: reader.array()?,
+            content: content(reader)?,
+        },
+        OUTPUT => {
+            let call = reader.var()?;
+            let count = reader.var()?;
+            let mut blocks = Vec::new();
+            for _ in 0..count {
+                blocks.push(block(reader)?);
+            }
+            Entry::Output { call, blocks }
+        }
+        RESULT => Entry::Result {
+            call: reader.var()?,
+            block: reader.var()?,
+            status: reader.tag("status", Status::from_byte)?,
+            content: content(reader)?,
+        },
+        TEMPLATE => Entry::Template(reader.array()?),
+        VALUE => Entry::Value {
+            what: reader.tag("value", ValueKind::from_byte)?,
+            bytes: reader.bytes()?.to_vec(),
+        },
+        SUMMARY => Entry::Summary(content(reader)?),
+        SEEN => {
+            let count = reader.var()?;
+            let mut ids = Vec::new();
+            for _ in 0..count {
+                let turn = reader.var()?;
+                ids.push((turn, reader.array()?));
+            }
+            Entry::Seen(ids)
+        }
+        CLOSE => Entry::Close(reader.tag("outcome", Outcome::from_byte)?),
+        byte => {
+            return Err(WireError::Tag {
+                what: "entry",
+                byte,
+            });
+        }
+    };
+    reader.done()?;
+    Ok(entry)
+}
+
+pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
+    let mut reader = Reader::new(body);
+    let mut entries = Vec::new();
+    while reader.rest() > 0 {
+        let kind = reader.u8()?;
+        let mut payload = Reader::new(reader.bytes()?);
+        entries.push(entry(kind, &mut payload)?);
+    }
+    Ok(entries)
+}
+
+pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8()?;
+    if version != VERSION {
+        return Err(WireError::Version(version));
+    }
+    let flags = reader.u8()?;
+    if flags & !FLAGS_KNOWN != 0 {
+        return Err(WireError::Flags(flags));
+    }
+    let kind = Kind::from_byte(flags & KIND_BITS).ok_or(WireError::Flags(flags))?;
+    let epoch = reader.var()?;
+    let seq = reader.var()?;
+    let turn = reader.var()?;
+    let compressed = if flags & COMPRESSED == 0 {
+        None
+    } else {
+        Some(reader.var()?)
+    };
+    let plain_len = reader.var()?;
+    let body_len = reader.var()?;
+    let whole = body_len.saturating_add(CHECK_BYTES as u64);
+    let torn = sim::mutated(Mutation::TornAccepted) && (reader.rest() as u64) < whole;
+    let body = if torn {
+        reader.take(body_len.min(reader.rest() as u64))?
+    } else {
+        reader.take(body_len)?
+    };
+    if !torn && !sim::mutated(Mutation::ChecksumSkipped) {
+        let computed = xxh64(&bytes[..reader.at], session_key);
+        let stored = u64::from_le_bytes(reader.array()?);
+        if stored != computed {
+            return Err(WireError::Checksum { stored, computed });
+        }
+        reader.done()?;
+    }
+    let plain = match compressed {
+        None => body.to_vec(),
+        Some(id) if torn => {
+            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+            dictionary::decompress(body, dictionary, Some(plain_len)).unwrap_or_default()
+        }
+        Some(id) => {
+            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+            dictionary::decompress(body, dictionary, Some(plain_len))?
+        }
+    };
+    if plain.len() as u64 != plain_len && !torn {
+        return Err(WireError::Length {
+            declared: plain_len,
+            actual: plain.len() as u64,
+        });
+    }
+    let entries = if torn {
+        decode_entries(&plain).unwrap_or_default()
+    } else {
+        decode_entries(&plain)?
+    };
+    Ok(Decoded {
+        header: Header {
+            kind,
+            epoch,
+            seq,
+            turn,
+        },
+        entries,
+        compressed,
+        chunked: flags & CHUNKED != 0,
+    })
+}
+
+#[must_use]
+pub fn pack_chunks(rows: &[ChunkRow]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(
+        rows.iter()
+            .map(|row| HASH_BYTES + var_len(row.body.len() as u64) + row.body.len())
+            .sum(),
+    );
+    for row in rows {
+        packed.extend_from_slice(&row.hash);
+        put_var(&mut packed, row.body.len() as u64);
+        packed.extend_from_slice(&row.body);
+    }
+    packed
+}
+
+pub fn unpack_chunks(packed: &[u8]) -> Result<Vec<(Hash, &[u8])>, WireError> {
+    let mut reader = Reader::new(packed);
+    let mut rows = Vec::new();
+    while reader.rest() > 0 {
+        let hash = reader.array::<HASH_BYTES>()?;
+        rows.push((hash, reader.bytes()?));
+    }
+    Ok(rows)
+}
+
+pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
+    let body = match compressed {
+        None => row.body.clone(),
+        Some(id) => {
+            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
+            dictionary::decompress(&row.body, dictionary, None)?
+        }
+    };
+    if *blake3(&body).as_bytes() != row.hash {
+        return Err(WireError::ChunkHash);
+    }
+    Ok(body)
+}

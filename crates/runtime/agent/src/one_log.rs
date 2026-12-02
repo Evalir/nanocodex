@@ -91,7 +91,6 @@ impl Policy {
     pub const MAX_ROW_BYTES: usize = 1 << 20;
     pub const MAX_TAIL_ROWS: usize = 1_024;
     pub const SNAPSHOT_COST_RATIO: usize = 10;
-    pub const CHAIN_BYTES_MAX: usize = nanocode_turnlog::CHAIN_WINDOW_BYTES * 8;
 
     #[must_use]
     pub fn unbounded() -> Self {
@@ -118,10 +117,7 @@ impl Default for Policy {
         if thread_scope_sim::mutated(thread_scope_sim::Mutation::DefaultUnbounded) {
             return Self::unbounded();
         }
-        let chains_bounded =
-            !thread_scope_sim::mutated(thread_scope_sim::Mutation::ChainsUnbounded);
         Self {
-            chain_bytes_max: chains_bounded.then_some(Self::CHAIN_BYTES_MAX),
             max_row_bytes: Some(Self::MAX_ROW_BYTES),
             max_tail_bytes: Some(Self::MAX_TAIL_BYTES),
             retain_finished: Some(Self::RETAIN_FINISHED),
@@ -420,8 +416,8 @@ fn put(writing: &mut Writing, state: &str, records: &[StoreRecord]) -> Result<()
         let value = shared::staged(writing.fold(), state, record);
         if writing.fold().stored(&key) != Some(&*value) {
             let value = match value {
-                std::borrow::Cow::Borrowed(_) => Arc::clone(&record.value),
-                std::borrow::Cow::Owned(spliced) => Arc::from(spliced),
+                std::borrow::Cow::Borrowed(_) => record.value.clone(),
+                std::borrow::Cow::Owned(spliced) => spliced.into(),
             };
             writing.push(Record::Stored { key, value })?;
         }

@@ -365,6 +365,10 @@ impl Tool for Holding {
         self.inner.running_tasks()
     }
 
+    fn background_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
+        self.inner.background_tasks()
+    }
+
     fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         session_id: &'life1 str,

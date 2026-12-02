@@ -2345,6 +2345,8 @@ pub(super) struct Unstarted {
     stateless_http: bool,
     #[serde(skip)]
     pub(super) restored: bool,
+    #[serde(skip)]
+    pub(super) reopened: bool,
 }
 
 impl Unstarted {
@@ -2357,6 +2359,7 @@ impl Unstarted {
             provider: options.selected_provider().map(str::to_owned),
             stateless_http: options.stateless_http,
             restored: false,
+            reopened: false,
         }
     }
 

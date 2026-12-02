@@ -138,14 +138,15 @@ impl Tables {
             let retained = self
                 .records
                 .get(&(state_id.to_owned(), record.key.clone()))
+                .map(|value| &**value)
                 .or_else(|| staged.get(&record.key).copied());
-            if retained.is_some_and(|value| *value != record.value) {
+            if retained.is_some_and(|value| value != record.value.as_str()) {
                 return Err(StoreError::NotCommitted(format!(
                     "durability record `{}` has conflicting content",
                     record.key
                 )));
             }
-            staged.insert(record.key.clone(), &record.value);
+            staged.insert(record.key.clone(), record.value.as_str());
         }
         let first_event = self
             .events
@@ -162,7 +163,7 @@ impl Tables {
             if record.value.is_empty() {
                 self.records.remove(&key);
             } else {
-                self.records.entry(key).or_insert(record.value);
+                self.records.entry(key).or_insert(record.value.into_arc());
             }
         }
         let state = self.states.entry(state_id.to_owned()).or_default();

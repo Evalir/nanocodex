@@ -13,4 +13,4 @@ pub use model::{
     Refusal, normalize, parent,
 };
 pub use sql::{Clock, Collected, SqlStore, Sweep, Swept, system_clock};
-pub use store::{Batch, Blob, Failure, Store};
+pub use store::{Batch, Blob, Failure, NoRoots, Roots, Store};

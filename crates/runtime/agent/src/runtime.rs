@@ -630,6 +630,12 @@ impl<B, D: NativeDefaults> RuntimeBuilder<B, D> {
         self
     }
     #[must_use]
+    pub fn direct_code_tools(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.defaults
+            .direct_code_tools(names.into_iter().map(Into::into).collect());
+        self
+    }
+    #[must_use]
     pub fn tool_provider(
         mut self,
         provider: impl nanocode_tool_host::runtime::DynamicToolProvider + 'static,

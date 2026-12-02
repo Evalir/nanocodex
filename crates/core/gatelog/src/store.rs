@@ -1,0 +1,158 @@
+use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_platform::{MaybeSend, MaybeSync};
+
+use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, session_key};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Session {
+    id: String,
+    key: u64,
+}
+
+impl Session {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        let id = id.into();
+        let key = session_key(&id);
+        Self { id, key }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn key(&self) -> u64 {
+        self.key
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Head {
+    pub epoch: u64,
+    pub last: u64,
+    pub root: u64,
+}
+
+impl Head {
+    #[must_use]
+    pub const fn next(self) -> u64 {
+        self.last + 1
+    }
+
+    #[must_use]
+    pub const fn first(self) -> u64 {
+        if self.root == 0 { 1 } else { self.root }
+    }
+
+    #[must_use]
+    pub fn after(self, kind: Kind, seq: u64) -> Self {
+        Self {
+            epoch: self.epoch,
+            last: seq,
+            root: if kind == Kind::Compaction {
+                seq
+            } else {
+                self.root
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tip {
+    pub head: Head,
+    pub check: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GateError {
+    Fenced { head: Head },
+    Uncertain,
+    Backend(StoreError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    Committed(Head),
+    Retry,
+    Fenced(Head),
+}
+
+#[must_use]
+pub fn check(record: &[u8]) -> Option<u64> {
+    let at = record.len().checked_sub(CHECK_BYTES)?;
+    let mut bytes = [0; CHECK_BYTES];
+    bytes.copy_from_slice(&record[at..]);
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[must_use]
+pub fn resolve(sent: &Encoded, before: Head, tip: Tip) -> Resolution {
+    let seq = sent.header.seq;
+    if tip.head.epoch != before.epoch {
+        return Resolution::Fenced(tip.head);
+    }
+    if tip.head.last == seq && tip.check.is_some() && tip.check == check(&sent.bytes) {
+        return Resolution::Committed(before.after(sent.header.kind, seq));
+    }
+    if tip.head.last == before.last && before.next() == seq {
+        return Resolution::Retry;
+    }
+    Resolution::Fenced(tip.head)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkKey {
+    pub seq: u64,
+    pub ord: u32,
+    pub hash: Hash,
+}
+
+pub trait LiveSink: MaybeSend {
+    fn head(&mut self, head: Head) -> Result<(), StoreError>;
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError>;
+}
+
+pub trait ChunkSink: MaybeSend {
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError>;
+}
+
+pub trait GateStore: MaybeSend + MaybeSync {
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>>;
+
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>>;
+
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>>;
+
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>>;
+
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>>;
+
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>>;
+
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>>;
+}

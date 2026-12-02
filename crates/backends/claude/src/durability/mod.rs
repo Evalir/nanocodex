@@ -27,14 +27,18 @@ use crate::{
     },
 };
 
+mod extract;
 mod facts;
 mod fold;
 mod format;
 mod prefetch;
 mod referenced;
+mod steers;
+pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
+pub(crate) use fold::{Rendering, Restored, Standing};
 pub(crate) use fold::tool_output;
-pub use fold::{ClaudeDecision, ClaudeFold};
+pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use format::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
@@ -75,6 +79,9 @@ impl DurableBackendRegistration for Claude {
 
 impl DurableAgentExt for ClaudeBuilder {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
+        if state.facts_only() {
+            return self.folded(state).await;
+        }
         let state_id = state.state_id().to_owned();
         let journal = state.child_journal();
         let (owner, checkpoint) = async {
@@ -151,7 +158,7 @@ impl DurableAgentExt for ClaudeBuilder {
                 log.logs_facts()
                     .await
                     .map_err(nanocode_durability::agent_store_error)?,
-                ClaudeFacts::open(log)?,
+                ClaudeFacts::opened(log, state.facts_only())?,
             )),
             None => None,
         };
@@ -173,6 +180,7 @@ impl DurableAgentExt for ClaudeBuilder {
                     stored,
                     &mut read,
                     format::Lazy::Compacted,
+                    format::Messages::Loaded,
                 )
                 .await
                 .map_err(agent_error)?;
@@ -213,6 +221,7 @@ impl DurableAgentExt for ClaudeBuilder {
                             decoded,
                             &mut read,
                             format::Lazy::Compacted,
+                            format::Messages::Loaded,
                         )
                         .instrument(span)
                         .await
@@ -266,6 +275,9 @@ impl DurableAgentExt for ClaudeBuilder {
             stored: nanocode_sync::Slot::new(Some(read).filter(|read| !read.is_empty())),
             facts,
             deferred: stored,
+            pages: true,
+            resumes: nanocode_sync::Slot::default(),
+            kept: nanocode_sync::AtomMap::default(),
         });
         let builder = builder.child_journal(journal);
         match (checkpoint, messages) {
@@ -311,7 +323,42 @@ async fn import_payload(
 }
 
 impl ClaudeBuilder {
-    pub(crate) fn deferred_durability(
+    async fn folded(self, state: DurableSession) -> AgentResult<Self> {
+        let log = state.facts().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only durable session keeps a fact log".to_owned(),
+            ))
+        })?;
+        let state_id = state.state_id().to_owned();
+        let scratch = scratch(&log, state_id.clone()).await?;
+        let facts = ClaudeFacts::opened(log, true)?;
+        let restored = facts.read(ClaudeFold::restored).await?;
+        let standing = facts.read(ClaudeFold::standing).await?;
+        let journal = scratch.child_journal();
+        let (owner, _) = scratch.acquire_agent().await.map_err(agent_error)?;
+        let policy = Arc::new(ClaudeExecution {
+            state_id,
+            owner,
+            branches: Branches {
+                store: state.shared_store(),
+                record: None,
+            },
+            session: scratch,
+            hydrated: nanocode_sync::Slot::default(),
+            prefetching: Prefetches::default(),
+            stored: nanocode_sync::Slot::default(),
+            facts: Some(facts),
+            deferred: None,
+            pages: false,
+            resumes: nanocode_sync::Slot::new(restored.open.clone()),
+            kept: nanocode_sync::AtomMap::default(),
+        });
+        self.child_journal(journal)
+            .folded_execution_policy(policy, restored)
+            .map(|builder| builder.folded_standing(standing))
+    }
+
+    pub(crate) async fn deferred_durability(
         self,
         state: &DurableSession,
         record: SessionRecord,
@@ -323,25 +370,83 @@ impl ClaudeBuilder {
             .capabilities(nanocode_agent_core::ModelTransport::Native)
             .check_service_tier(initial.service_tier)?;
         let existing = Arc::new(AtomicBool::new(false));
-        let (journal, seed) = state.seeded_child_journal();
+        let folded = match state.facts_only()
+            && !crate::sim::mutated(crate::sim::Mutation::DeferredJournalOnStore)
+        {
+            true => Some(Folded::open(state).await?),
+            false => None,
+        };
+        let (journal, seed) = match &folded {
+            Some(folded) => folded.scratch.seeded_child_journal(),
+            None => state.seeded_child_journal(),
+        };
+        let lineage = record.lineage.clone();
+        let lazy = LazyClaudeExecution {
+            facts_only: folded.is_some(),
+            folded: nanocode_sync::Slot::new(folded),
+            ..LazyClaudeExecution::deferred(
+                state.shared_store(),
+                record,
+                initial,
+                Arc::clone(&existing),
+                seed.claim(),
+            )
+        };
         let builder = self
-            .lineage(record.lineage.clone())
+            .lineage(lineage)
             .thinking(initial.thinking)?
             .fast_mode(initial.service_tier != nanocode_agent_core::ServiceTier::Standard)
             .initial_developer_notices(vec![(nanocode_platform::uuid_v7().to_string(), notice)])
             .child_journal(journal)
-            .execution_policy(
-                Arc::new(LazyClaudeExecution::deferred(
-                    state.shared_store(),
-                    record,
-                    initial,
-                    Arc::clone(&existing),
-                    seed.claim(),
-                )),
-                None,
-            )?;
+            .execution_policy(Arc::new(lazy), None)?;
         Ok((builder, existing, seed))
     }
+}
+
+struct Folded {
+    log: Arc<dyn nanocode_durability::FactLog>,
+    scratch: DurableSession,
+}
+
+impl Folded {
+    async fn open(state: &DurableSession) -> AgentResult<Self> {
+        let log = state.facts().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only durable session keeps a fact log".to_owned(),
+            ))
+        })?;
+        let scratch = scratch(&log, state.state_id().to_owned()).await?;
+        Ok(Self { log, scratch })
+    }
+}
+
+async fn scratch(
+    log: &Arc<dyn nanocode_durability::FactLog>,
+    state_id: String,
+) -> AgentResult<DurableSession> {
+    let store = nanocode_durability::MemoryStore::new().map_err(agent_error)?;
+    let window = log.resend_turns().map(|turns| {
+        match crate::sim::mutated(crate::sim::Mutation::ReceiptsBelowWindow) {
+            true => turns.saturating_sub(1),
+            false => turns,
+        }
+    });
+    match window {
+        Some(turns) => {
+            DurableSession::open_with_terminal_receipt_limit(
+                store,
+                state_id,
+                usize::try_from(turns).map_err(|_| {
+                    agent_error(nanocode_durability::Error::InvalidState(format!(
+                        "a resend window of {turns} turns does not fit in memory"
+                    )))
+                })?,
+            )
+            .await
+        }
+        None => DurableSession::open(store, state_id).await,
+    }
+    .map_err(agent_error)
 }
 
 struct ClaudeExecution {
@@ -354,6 +459,16 @@ struct ClaudeExecution {
     stored: nanocode_sync::Slot<HashSet<String>>,
     facts: Option<ClaudeFacts>,
     deferred: Option<Value>,
+    pages: bool,
+    resumes: nanocode_sync::Slot<(String, u32)>,
+    kept: nanocode_sync::AtomMap<(String, String), KeptStep>,
+}
+
+#[derive(Clone)]
+enum KeptStep {
+    Begun(Arc<str>),
+    Notice(Arc<Value>),
+    Completed(Arc<RawValue>),
 }
 
 struct Deferred {
@@ -382,6 +497,9 @@ struct LazyClaudeExecution {
     /// A continuation read ahead before the owner was acquired: the
     /// acquired execution starts with it, under its key.
     ahead: nanocode_sync::Slot<(String, Value)>,
+
+    facts_only: bool,
+    folded: nanocode_sync::Slot<Folded>,
 }
 
 impl LazyClaudeExecution {
@@ -394,6 +512,8 @@ impl LazyClaudeExecution {
             model: nanocode_sync::Atom::default(),
             deferred: None,
             ahead: nanocode_sync::Slot::default(),
+            facts_only: false,
+            folded: nanocode_sync::Slot::default(),
         }
     }
 
@@ -430,6 +550,15 @@ impl LazyClaudeExecution {
         let policy = self
             .ready
             .get_or_try_init(|| async {
+                if self.facts_only {
+                    let folded = self.folded.take().ok_or_else(|| {
+                        agent_error(nanocode_durability::Error::InvalidState(
+                            "a facts-only deferred session opens its scratch journal once"
+                                .to_owned(),
+                        ))
+                    })?;
+                    return self.folded_acquired(folded, initial, &committed).await;
+                }
                 let mut record = self.record.clone();
                 if let Some(model) = Option::clone(&self.model.get()) {
                     record.model = model;
@@ -504,7 +633,7 @@ impl LazyClaudeExecution {
                             .logs_facts()
                             .await
                             .map_err(nanocode_durability::agent_store_error)?;
-                        let facts = ClaudeFacts::open(log)?;
+                        let facts = ClaudeFacts::opened(log, state.facts_only())?;
                         if let Some(payload) = based.as_ref().filter(|_| !logged) {
                             import_payload(&facts, &owner, &record.session_id, payload).await?;
                         }
@@ -530,6 +659,9 @@ impl LazyClaudeExecution {
                         stored: nanocode_sync::Slot::default(),
                         facts,
                         deferred: None,
+                        pages: true,
+                        resumes: nanocode_sync::Slot::default(),
+                        kept: nanocode_sync::AtomMap::default(),
                     },
                     reopened,
                 })
@@ -537,6 +669,70 @@ impl LazyClaudeExecution {
             .await?;
         Ok((policy, committed.load(Ordering::SeqCst)))
     }
+
+    async fn folded_acquired(
+        &self,
+        folded: Folded,
+        initial: Option<EncodedPayload>,
+        committed: &AtomicBool,
+    ) -> AgentResult<Acquired> {
+        let Folded { log, scratch } = folded;
+        let deferred = self.deferred.as_ref().ok_or_else(|| {
+            agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only deferred execution acquires only its deferred session".to_owned(),
+            ))
+        })?;
+        let facts = ClaudeFacts::opened(log, true)?;
+        let reopened = facts.seq().await? != 0;
+        let restored = facts.read(ClaudeFold::restored).await?;
+        let owner = match initial.filter(|_| !reopened) {
+            Some(payload) => match scratch
+                .acquire_agent_with_initial_checkpoint_and_journal(
+                    Some(deferred.initial),
+                    payload,
+                    &deferred.journal,
+                )
+                .await
+                .map_err(agent_error)?
+            {
+                (owner, InitialAcquisition::Committed) => {
+                    committed.store(true, Ordering::SeqCst);
+                    owner
+                }
+                (owner, InitialAcquisition::Existing(_)) => owner,
+            },
+            None => scratch.acquire_agent().await.map_err(agent_error)?.0,
+        };
+        let hydrated = nanocode_sync::Slot::default();
+        if let Some((key, cursor)) = self.ahead.take() {
+            hydrated.put((key, ClaudeContinuation::whole(cursor), true));
+        }
+        Ok(Acquired {
+            execution: ClaudeExecution {
+                state_id: self.record.session_id.clone(),
+                owner,
+                branches: Branches {
+                    store: self.store.clone(),
+                    record: None,
+                },
+                session: scratch,
+                hydrated,
+                prefetching: Prefetches::default(),
+                stored: nanocode_sync::Slot::default(),
+                facts: Some(facts),
+                deferred: None,
+                pages: false,
+                resumes: nanocode_sync::Slot::new(restored.open),
+                kept: nanocode_sync::AtomMap::default(),
+            },
+            reopened,
+        })
+    }
+}
+
+fn facts_store(branches: &Branches) -> Option<SharedStore> {
+    Some(branches.store.clone())
+        .filter(|store| branches.record.is_none() && nanocode_durability::StateStore::facts_only(store))
 }
 
 fn branch_child(
@@ -752,7 +948,17 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
     }
 
     fn pages_messages(&self) -> bool {
-        true
+        !self.facts_only
+    }
+
+    fn passed(&self, id: &str, round: u32) {
+        if let Some(acquired) = self.acquired() {
+            acquired.passed(id, round);
+        }
+    }
+
+    fn journals_continuation(&self) -> bool {
+        !self.facts_only
     }
 
     fn take_stored_records(&self) -> Option<HashSet<String>> {
@@ -911,14 +1117,22 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         branch_child(
             &Branches {
                 store: self.store.clone(),
-                record: Some(self.record.clone()),
+                record: Some(self.record.clone()).filter(|_| !self.facts_only),
             },
             child,
         )
     }
+
+    fn facts_store(&self) -> Option<SharedStore> {
+        Some(self.store.clone()).filter(|_| self.facts_only)
+    }
 }
 
 impl ClaudeExecution {
+    fn kept_facts(&self) -> Option<&ClaudeFacts> {
+        self.facts.as_ref().filter(|facts| facts.facts_only())
+    }
+
     async fn read_continuation(
         &self,
         value: EncodedPayload,
@@ -954,6 +1168,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         branch_child(&self.branches, child)
     }
 
+    fn facts_store(&self) -> Option<SharedStore> {
+        facts_store(&self.branches)
+    }
+
     fn admit(
         &self,
         id: String,
@@ -982,10 +1200,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     // live conversation already holds; Null tells the agent to
                     // reuse it rather than hydrate a second full copy.
                     checkpoint: match checkpoint {
-                        Some(checkpoint) => {
+                        Some(checkpoint) if self.pages => {
                             hydrate(reader, checkpoint, &mut HashSet::new()).await?
                         }
-                        None => Value::Null,
+                        _ => Value::Null,
                     },
                     output: format::hydrate_output(reader, output)
                         .await
@@ -1042,6 +1260,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         message_id: String,
         input_json: String,
     ) -> PolicyFuture<'_, SteerReceiptStatus> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::receipt(&self.owner, facts, message_id, input_json));
+        }
         Box::pin(async move {
             let input: Box<RawValue> = serde_json::from_str(&input_json).map_err(|error| {
                 nanocode_agent_core::NanocodeError::InvalidRequest(error.to_string())
@@ -1090,6 +1311,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         id: String,
         steers: Vec<(String, String, String)>,
     ) -> PolicyFuture<'_, Vec<Option<(u32, u32)>>> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::carry(&self.owner, facts, id, steers));
+        }
         Box::pin(async move {
             let raw = |json: &str| {
                 serde_json::from_str::<Box<RawValue>>(json).map_err(|error| {
@@ -1141,6 +1365,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         })
     }
     fn bind_steer(&self, id: String, index: u32, boundary: u32) -> PolicyFuture<'_, ()> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::bind(&self.owner, facts, id, index..=index, boundary));
+        }
         Box::pin(async move {
             self.owner
                 .bind_steer(id, index, boundary)
@@ -1154,6 +1381,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         steers: std::ops::RangeInclusive<u32>,
         boundary: u32,
     ) -> PolicyFuture<'_, ()> {
+        if let Some(facts) = self.kept_facts() {
+            return Box::pin(steers::bind(&self.owner, facts, id, steers, boundary));
+        }
         Box::pin(async move {
             self.owner
                 .bind_steers(id, steers, boundary)
@@ -1335,6 +1565,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         input: Box<RawValue>,
     ) -> PolicyFuture<'_, Step> {
         Box::pin(async move {
+            if !self.pages {
+                return self.begin_kept(&id, step_id, &kind, None);
+            }
             let begun = self
                 .owner
                 .begin_step(id, step_id, kind.clone(), &*input)
@@ -1350,6 +1583,14 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         begin: Option<BeginRequest<'a>>,
     ) -> PolicyFuture<'a, Option<Step>> {
         Box::pin(async move {
+            if !self.pages {
+                for write in writes {
+                    self.keep_write(&id, write)?;
+                }
+                return begin
+                    .map(|begin| self.begin_kept(&id, begin.step_id, &begin.kind, None))
+                    .transpose();
+            }
             let fused = writes.iter().map(owner_write).collect::<Vec<_>>();
             let Some(begin) = begin else {
                 if !fused.is_empty() {
@@ -1413,6 +1654,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn defer_writes(&self, id: String, writes: Vec<JournalWrite>) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            if !self.pages {
+                for write in writes {
+                    self.keep_write(&id, write)?;
+                }
+                return Ok(());
+            }
             for write in &writes {
                 match owner_write(write) {
                     OwnerWrite::Advance { continuation } => {
@@ -1450,6 +1697,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         input: Value,
     ) -> PolicyFuture<'_, Step> {
         Box::pin(async move {
+            if !self.pages {
+                return self.begin_kept(&id, step_id, &kind, Some(input));
+            }
             let begun = self
                 .owner
                 .begin_step(id, step_id, kind.clone(), &input)
@@ -1460,6 +1710,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn complete_step(&self, id: String, step_id: String, output: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            if !self.pages {
+                let output = serde_json::value::to_raw_value(&output).map_err(|error| {
+                    agent_error(nanocode_durability::Error::InvalidPayload(error))
+                })?;
+                self.complete_kept(&id, step_id, Arc::from(output));
+                return Ok(());
+            }
             self.owner
                 .complete_step(id, step_id, &output)
                 .await
@@ -1469,6 +1726,10 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn complete(&self, id: String, checkpoint: Value, output: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            self.forget_kept(&id);
+            if self.kept_facts().is_some() {
+                steers::consume(&self.owner, &id).await?;
+            }
             self.owner
                 .complete(id, payload(&checkpoint)?, &output)
                 .await
@@ -1478,6 +1739,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn fail(&self, id: String, checkpoint: Value, error: String) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            self.forget_kept(&id);
             self.owner
                 .fail(id, payload(&checkpoint)?, error)
                 .await
@@ -1496,6 +1758,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn cancel(&self, id: String, checkpoint: Value) -> PolicyFuture<'_, ()> {
         Box::pin(async move {
+            self.forget_kept(&id);
             self.owner
                 .cancel(id, Some(payload(&checkpoint)?))
                 .await
@@ -1504,7 +1767,37 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn pages_messages(&self) -> bool {
-        true
+        self.pages
+    }
+
+    fn journals_continuation(&self) -> bool {
+        self.pages
+    }
+
+    fn passed(&self, id: &str, round: u32) {
+        if self.pages {
+            return;
+        }
+        let passed = |step: &str| {
+            step.strip_prefix("tool-")
+                .and_then(|step| step.split_once('-'))
+                .and_then(|(index, _)| index.parse::<u32>().ok())
+                .is_some_and(|index| index < round)
+        };
+        self.kept.update(|kept| {
+            kept.retain(|(operation, step), kept| {
+                operation != id || matches!(kept, KeptStep::Notice(_)) || !passed(step)
+            });
+        });
+    }
+
+    fn resumed(&self, id: &str) -> Option<u32> {
+        let (turn, calls) = self.resumes.take()?;
+        if turn == id {
+            return Some(calls);
+        }
+        self.resumes.put((turn, calls));
+        None
     }
 
     fn take_stored_records(&self) -> Option<HashSet<String>> {
@@ -1526,9 +1819,22 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
             } else {
                 format::Lazy::Compacted
             };
-            let hydrated =
-                format::hydrate_paged(PayloadReader::from(&self.owner), stored, &mut read, lazy)
-                    .await;
+            let form = if self.session.memory_budget().is_bounded()
+                && lazy != format::Lazy::Whole
+                && !crate::sim::mutated(crate::sim::Mutation::RestoredOwnersHeld)
+            {
+                format::Messages::Referenced
+            } else {
+                format::Messages::Loaded
+            };
+            let hydrated = format::hydrate_paged(
+                PayloadReader::from(&self.owner),
+                stored,
+                &mut read,
+                lazy,
+                form,
+            )
+            .await;
             let keys = read.len().saturating_sub(known) as u64;
             self.stored.put(read);
             let (head, pages) = hydrated.map_err(agent_error)?;
@@ -1602,7 +1908,7 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
-        Some(self.session.memory_budget())
+        self.pages.then(|| self.session.memory_budget())
     }
 
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {
@@ -1621,6 +1927,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         Box::pin(async move {
             let checkpoint = EncodedPayload::from_json(Arc::from(checkpoint.json.get()))
                 .with_payloads(checkpoint.records);
+            if !matches!(settlement, Settlement::FailAttempt(_)) {
+                self.forget_kept(&id);
+            }
+            if matches!(settlement, Settlement::Complete(_)) && self.kept_facts().is_some() {
+                steers::consume(&self.owner, &id).await?;
+            }
             match settlement {
                 Settlement::Complete(output) => self.owner.complete(id, checkpoint, &*output).await,
                 Settlement::Fail(error) => self.owner.fail(id, checkpoint, error).await,
@@ -1633,6 +1945,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn cancel_unstarted(&self, id: String) -> PolicyFuture<'_, bool> {
         Box::pin(async move {
+            if self.kept_any(&id) {
+                return Ok(false);
+            }
             match self.owner.cancel(id, None).await {
                 Ok(()) => Ok(true),
                 Err(nanocode_durability::Error::CancellationCheckpointRequired { .. }) => Ok(false),
@@ -1651,6 +1966,9 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
 
     fn developer_notices(&self, id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
         Box::pin(async move {
+            if !self.pages {
+                return self.kept_notices(&id);
+            }
             let operation = if crate::sim::mutated(crate::sim::Mutation::FirstTurnRestoresHistory) {
                 let state = self.session.state().await.map_err(agent_error)?;
                 state.operation(&id).cloned()
@@ -1728,6 +2046,99 @@ fn owner_write(write: &JournalWrite) -> OwnerWrite {
 }
 
 impl ClaudeExecution {
+    fn begin_kept(
+        &self,
+        id: &str,
+        step_id: String,
+        kind: &str,
+        input: Option<Value>,
+    ) -> AgentResult<Step> {
+        let key = (id.to_owned(), step_id);
+        let notice = input.filter(|_| kind == "developer_notice").map(Arc::new);
+        let kept = self.kept.update(|kept| {
+            let found = kept.get(&key).cloned();
+            if found.is_none() {
+                match &notice {
+                    Some(notice) => {
+                        kept.insert(key.clone(), KeptStep::Notice(Arc::clone(notice)));
+                    }
+                    None if kind == "tool" => {
+                        kept.insert(key.clone(), KeptStep::Begun(Arc::from(kind)));
+                    }
+                    None => {}
+                }
+            }
+            found
+        });
+        match kept {
+            None | Some(KeptStep::Notice(_)) => Ok(Step::Execute),
+            Some(KeptStep::Begun(begun)) if *begun == *kind => Ok(Step::Interrupted),
+            Some(KeptStep::Begun(begun)) => {
+                Err(agent_error(nanocode_durability::Error::InvalidState(
+                    format!("step `{}` began as {begun} and again as {kind}", key.1),
+                )))
+            }
+            Some(KeptStep::Completed(output)) => serde_json::from_str(output.get())
+                .map(Step::Replay)
+                .map_err(|error| agent_error(nanocode_durability::Error::InvalidPayload(error))),
+        }
+    }
+
+    fn complete_kept(&self, id: &str, step_id: String, output: Arc<RawValue>) {
+        let key = (id.to_owned(), step_id);
+        self.kept.update(|kept| {
+            if !matches!(kept.get(&key), Some(KeptStep::Notice(_))) {
+                kept.insert(key.clone(), KeptStep::Completed(Arc::clone(&output)));
+            }
+        });
+    }
+
+    fn keep_write(&self, id: &str, write: JournalWrite) -> AgentResult<()> {
+        match write {
+            JournalWrite::Complete {
+                step_id, output, ..
+            } => {
+                self.complete_kept(id, step_id, Arc::from(output));
+                Ok(())
+            }
+            JournalWrite::Advance(_) => Err(agent_error(nanocode_durability::Error::InvalidState(
+                "a facts-only Claude execution holds its continuation in memory".to_owned(),
+            ))),
+        }
+    }
+
+    fn kept_any(&self, id: &str) -> bool {
+        self.kept
+            .update(|kept| kept.iter().any(|((operation, _), _)| operation == id))
+    }
+
+    fn forget_kept(&self, id: &str) {
+        if self.kept_any(id) {
+            self.kept
+                .update(|kept| kept.retain(|(operation, _), _| operation != id));
+        }
+    }
+
+    fn kept_notices(&self, id: &str) -> AgentResult<Vec<(String, String)>> {
+        let mut notices = self.kept.update(|kept| {
+            kept.iter()
+                .filter(|((operation, _), _)| operation == id)
+                .filter_map(|((_, step), kept)| match kept {
+                    KeptStep::Notice(notice) => Some((step.clone(), Arc::clone(notice))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        notices.sort_by(|(left, _), (right, _)| left.cmp(right));
+        notices
+            .into_iter()
+            .map(|(_, notice)| {
+                serde_json::from_value((*notice).clone())
+                    .map_err(|error| agent_error(nanocode_durability::Error::InvalidPayload(error)))
+            })
+            .collect()
+    }
+
     async fn earlier_input(
         &self,
         wire: &PreparedWire,

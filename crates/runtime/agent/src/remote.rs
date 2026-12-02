@@ -11,13 +11,13 @@ use nanocode_agent_core::{
         AgentFactory, BackendFuture, BackendPrompt, BackendPromptRoute, BackendRuntime,
         BackendTurn, BackendTurnKey, LifecycleBackend,
     },
-    events::{AgentEventKind, AgentEventPublisher},
+    events::{AgentEventKind, AgentEventPublisher, EventPayload},
     input::Prompt,
 };
 use nanocode_subagents::sim::{Mutation, mutated};
 use nanocode_sync::{Atom, AtomMap};
 use nanocode_tool_contracts::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
 
 const REMOTE_MARKER: &str = "remote_child";
 
@@ -145,10 +145,15 @@ impl RemoteChildren {
             .map(|child| child.tools.as_ref().clone())
     }
 
-    pub fn publish(&self, session_id: &str, kind: AgentEventKind, payload: Arc<RawValue>) -> bool {
+    pub fn publish(
+        &self,
+        session_id: &str,
+        kind: AgentEventKind,
+        payload: impl Into<EventPayload>,
+    ) -> bool {
         self.children
             .get(session_id)
-            .is_some_and(|child| child.events.publish_next(kind, payload).is_ok())
+            .is_some_and(|child| child.events.publish_next(kind, payload.into()).is_ok())
     }
 
     pub async fn call_tool(&self, session_id: &str, call: ChildToolCall<'_>) -> Result<ToolOutput> {
@@ -192,7 +197,8 @@ impl RemoteChildren {
             spec.model.clone(),
             Arc::new(ChildFactory(Arc::downgrade(&self))) as Arc<dyn AgentFactory>,
         )
-        .with_root_session_id(spec.lineage.root_session_id.as_str());
+        .with_root_session_id(spec.lineage.root_session_id.as_str())
+        .with_origin(spec.lineage.origin);
         if let Some(factory) = Option::clone(&self.spawn_factory.get()) {
             handle = handle.with_spawn_factory(factory);
         }

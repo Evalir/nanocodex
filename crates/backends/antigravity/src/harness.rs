@@ -31,6 +31,7 @@ pub struct AntigravityHarness {
     sender: Option<Arc<dyn Sender>>,
     direct_tools_for: Option<Direct>,
     direct_subagents: bool,
+    host_reinvokes_root: bool,
     connection: Arc<nanocode_sync::OnceCell<Connection>>,
 }
 
@@ -112,6 +113,12 @@ impl AntigravityHarness {
     #[must_use]
     pub const fn direct_subagents(mut self, enabled: bool) -> Self {
         self.direct_subagents = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn host_reinvokes_root(mut self, reinvokes: bool) -> Self {
+        self.host_reinvokes_root = reinvokes;
         self
     }
 
@@ -374,6 +381,7 @@ impl AntigravityHarness {
             Arc::clone(&factory) as Arc<dyn nanocode_agent_core::backend::AgentFactory>,
         )
         .with_root_session_id(root)
+        .with_origin(lineage.origin)
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
         let app_data = self
@@ -481,6 +489,7 @@ impl AntigravityHarness {
             handle,
             committed,
             facts,
+            host_reinvokes_root: self.host_reinvokes_root,
         });
         factory.bind(&driver.inner);
         let driver = match (stored, imported) {

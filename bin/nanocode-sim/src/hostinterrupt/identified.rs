@@ -44,6 +44,7 @@ const DIRECT_SUBMIT: &str = "\"name\":\"submit_result\"";
 const RESULTS: [&str; 3] = ["call_output", "tool_result", "functionResponse"];
 const EXEC: &str = "exec";
 const UNSTARTED: &str = "could not start agent";
+const ACCEPTED: &str = "\"accepted\":true";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Policy {
@@ -63,6 +64,7 @@ struct Model {
     backend: Backend,
     calls: AtomicU64,
     tasks: AtomicU64,
+    after_receipt: AtomicU64,
     answered: Atom<Option<String>>,
 }
 
@@ -84,6 +86,9 @@ impl Model {
         }
         if body.contains(CHILD_MARK) && !answered {
             self.tasks.fetch_add(1, Ordering::AcqRel);
+        }
+        if body.contains(CHILD_MARK) && body.replace('\\', "").contains(ACCEPTED) {
+            self.after_receipt.fetch_add(1, Ordering::AcqRel);
         }
         match (answered, body.contains(DIRECT_SUBMIT)) {
             (true, _) => Reply::Text(CHILD_DONE),
@@ -391,6 +396,12 @@ async fn spawned(backend: Backend, policy: Policy, wire: &Wire) -> Result<(), St
             "the child's task reached the model {tasks} times instead of once"
         ));
     }
+    let after_receipt = wire.0.after_receipt.load(Ordering::Acquire);
+    if backend.ends_submitted_turns() && after_receipt != 0 {
+        return Err(format!(
+            "submitted_turn_continued: the child asked the model {after_receipt} more times after its submit_result was accepted"
+        ));
+    }
     if !accepted.iter().any(|id| id.starts_with(TASK_REQUEST)) {
         return Err(format!(
             "the child accepted its task without its request id, accepting {accepted:?}"
@@ -406,6 +417,7 @@ pub(super) fn simulate_case(seed: u64, backend: Backend, policy: Policy) -> (Vec
         backend,
         calls: AtomicU64::new(0),
         tasks: AtomicU64::new(0),
+        after_receipt: AtomicU64::new(0),
         answered: Atom::new(None),
     }));
     let (ended, result) = epoch(

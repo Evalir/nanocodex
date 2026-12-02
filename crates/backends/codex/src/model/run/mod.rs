@@ -32,7 +32,7 @@ use crate::client::{
     events::AgentEventKind,
     pricing::{ServiceTier, estimate_for_model},
     responses::{
-        ContentItem, FunctionOutputBody, MessageRole, RequestProfile, ResponseHistory,
+        ContentItem, FunctionOutputBody, MessageRole, RenderTemplate, RequestProfile, ResponseHistory,
         ResponseItem, ToolDefinition, Usage,
     },
     tower::{
@@ -114,6 +114,7 @@ pub(crate) struct ModelRun {
     finish_check: bool,
     images: ImageHistory,
     compaction_thinking: Option<Thinking>,
+    defaults: Option<crate::durability::Settings>,
 }
 
 pub(crate) struct TurnSteering {
@@ -122,6 +123,18 @@ pub(crate) struct TurnSteering {
     pub(crate) receiver: crate::agent::execution::SteerQueue,
     pub(crate) retained: Vec<QueuedSteer>,
     pub(crate) model_call_index: Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) ending: TurnEnding,
+}
+
+pub(crate) struct TurnEnding {
+    pub(crate) requested: Arc<nanocode_sync::Atom<Option<u64>>>,
+    pub(crate) key: u64,
+}
+
+impl TurnEnding {
+    fn requested(&self) -> bool {
+        self.requested.read(|key| *key == Some(self.key))
+    }
 }
 
 pub(crate) enum ModelTurnOutcome {
@@ -179,6 +192,10 @@ pub(crate) struct HistoryCheckpoint {
 }
 
 impl ModelCheckpoint {
+    pub(crate) fn adopt_provider_session(&mut self, provider_session_id: Arc<str>) {
+        self.provider_session_id = provider_session_id;
+    }
+
     pub(crate) fn workspace(&self) -> &str {
         &self.workspace
     }
@@ -208,6 +225,17 @@ impl ModelCheckpoint {
 
     pub(crate) fn restore_reasoning(&mut self, reasoning: crate::reasoning::ReasoningState) {
         self.conversation.reasoning = reasoning;
+    }
+
+    pub(crate) fn restore_continuation(
+        &mut self,
+        previous_response_id: &str,
+        delta_start: usize,
+    ) -> Result<()> {
+        self.conversation
+            .managed
+            .resume_continuation(previous_response_id, delta_start)
+            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
     }
 
     pub(crate) fn context_usage(&self) -> crate::session::ContextUsage {
@@ -327,6 +355,7 @@ impl ModelRun {
             finish_check: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
+            defaults: None,
         }
     }
 
@@ -371,10 +400,7 @@ impl ModelRun {
             context_source.with_fallback_global(checkpoint.global_instructions.clone());
         let global_instructions = context_source.global_instructions();
         let mut context = ContextState::new(selected_agents_md, checkpoint.context_baseline);
-        context.restore_host_instructions(
-            checkpoint.conversation.managed.history(),
-            &config.host_instructions(),
-        );
+        context.restore_host_instructions(&checkpoint.conversation.managed, &config);
         Self {
             events,
             provider_session_id,
@@ -419,6 +445,7 @@ impl ModelRun {
             finish_check: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
+            defaults: None,
         }
     }
 
@@ -447,6 +474,10 @@ impl ModelRun {
 
     pub(crate) const fn set_compaction_thinking(&mut self, thinking: Option<Thinking>) {
         self.compaction_thinking = thinking;
+    }
+
+    pub(crate) const fn set_defaults(&mut self, defaults: crate::durability::Settings) {
+        self.defaults = Some(defaults);
     }
 
     pub(crate) fn set_host_context(&mut self, host_context: Option<Arc<str>>) {
@@ -518,6 +549,7 @@ impl ModelRun {
     pub(crate) fn append_developer_message(
         &mut self,
         text: String,
+        supersede: Option<&str>,
         requested_workspace: Option<&str>,
     ) -> Result<ModelCheckpoint> {
         let item = ResponseItem::message(
@@ -538,6 +570,24 @@ impl ModelRun {
             session
                 .conversation
                 .append_client(self.pending_developer_messages.drain(..));
+        }
+        if let Some(prefix) = supersede {
+            session
+                .conversation
+                .managed
+                .supersede_client_authored(|item| {
+                    matches!(
+                        item,
+                        ResponseItem::Message {
+                            role: MessageRole::Developer,
+                            content,
+                            ..
+                        } if matches!(
+                            content.as_slice(),
+                            [ContentItem::InputText { text }] if text.starts_with(prefix)
+                        )
+                    )
+                });
         }
         session.conversation.append_client([item]);
         session.conversation.commit_tail();
