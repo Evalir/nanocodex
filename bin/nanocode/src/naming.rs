@@ -1,5 +1,7 @@
 use crate::app::{App, AppEvent};
 use nanocode::{Agent, NanocodeError, SessionTitle};
+use nanocode_sync::{mpsc::UnboundedSender, watch};
+use nanocode_tui::transcript::NoticeLevel;
 
 const RENAME_PROMPT: &str = "Name this session so the user can pick it out of a long list of sessions. Name what the session is about now, judged by its most recent messages: the work may have moved away from where it started, and the title follows it there. Write a short noun phrase of two to five words in sentence case, in the language the user writes in. Lead with the most specific component, feature, file, function, error or concept being worked on, kept verbatim, and leave out request verbs such as fix, add, implement or investigate. Reply with the title alone on one line: no quotes, punctuation around it, or explanation.";
 
@@ -58,6 +60,25 @@ pub(crate) fn chosen_title(args: &crate::cli::SessionArgs) -> crate::host::Resul
         }
         name => Ok(name.clone()),
     }
+}
+
+pub(crate) fn rex_tab_titles(tx: UnboundedSender<AppEvent>) -> Option<watch::Sender<String>> {
+    let block = crate::rex::current_block()?;
+    let (titles, mut pending) = watch::channel(String::new());
+    nanocode_platform::spawn_task(async move {
+        while pending.changed().await.is_ok() {
+            let title = pending.borrow_and_update();
+            if let Err(error) =
+                crate::rex::run(&["window", "rename", "--session", &block, "--", &title]).await
+            {
+                drop(tx.send(AppEvent::Notice(
+                    NoticeLevel::Warning,
+                    format!("Conversation renamed, but the Rex tab rename failed: {error}"),
+                )));
+            }
+        }
+    });
+    Some(titles)
 }
 
 impl App {
@@ -191,9 +212,17 @@ impl App {
             _ => None,
         };
         self.naming = Some(match update {
-            TitleUpdate::Read(Ok(Some(title)))
-            | TitleUpdate::Generated(Ok(Some(title)))
-            | TitleUpdate::Renamed(Ok(Some(title))) => Naming::Titled { session, title },
+            TitleUpdate::Read(Ok(Some(title))) | TitleUpdate::Generated(Ok(Some(title))) => {
+                Naming::Titled { session, title }
+            }
+            TitleUpdate::Renamed(Ok(Some(title))) => {
+                if let Some(titles) = &self.rex_tab_titles
+                    && titles.send(title.clone()).is_err()
+                {
+                    self.flash("Conversation renamed, but the Rex tab writer stopped");
+                }
+                Naming::Titled { session, title }
+            }
             TitleUpdate::Read(Ok(None)) | TitleUpdate::Generated(Ok(None)) => {
                 Naming::Untitled { session }
             }
