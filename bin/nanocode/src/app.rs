@@ -258,7 +258,7 @@ pub enum PickerPurpose {
     Harness,
     Thinking(ModelSelection, Route),
     Tier(ModelSelection, Thinking, Route),
-    Session(Vec<SessionSummary>),
+    Session(crate::sessions::SessionPicker),
     Recent(Vec<String>),
     Theme,
     Skill(Vec<String>),
@@ -663,6 +663,15 @@ async fn next_agent_event(
     }
 }
 
+async fn refresh_session_picker(overlay: &mut Option<Overlay>) -> bool {
+    match overlay {
+        Some(Overlay::Picker(PickerPurpose::Session(sessions), picker)) => {
+            sessions.refresh_live(picker).await
+        }
+        _ => std::future::pending().await,
+    }
+}
+
 impl App {
     pub fn session_id(&self) -> Option<String> {
         self.agent
@@ -861,6 +870,12 @@ impl App {
                             scheduler.request_streaming(Instant::now());
                         }
                         Redraw::None => {}
+                    }
+                }
+                changed = refresh_session_picker(&mut self.overlay) => {
+                    if changed {
+                        dirty = true;
+                        scheduler.request_immediate(Instant::now());
                     }
                 }
                 () = async {
@@ -1267,7 +1282,7 @@ impl App {
                         }
                     }
                     Ok(sessions) => {
-                        let picker = crate::sessions::picker(&sessions);
+                        let (sessions, picker) = crate::sessions::picker(sessions);
                         self.overlay =
                             Some(Overlay::Picker(PickerPurpose::Session(sessions), picker));
                     }
@@ -3606,10 +3621,9 @@ impl App {
                 }
             }
             PickerPurpose::Session(sessions) => {
-                let Some(session) = crate::sessions::session_at(&sessions, picker, index) else {
-                    return;
-                };
-                self.resume(session.record.session_id.clone());
+                if let Some(id) = sessions.session_id(index) {
+                    self.resume(id.to_owned());
+                }
             }
         }
     }

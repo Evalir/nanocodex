@@ -1,12 +1,62 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nanocode::durability::{SessionSummary, TranscriptItem};
+use nanocode_executor::JoinHandle;
 use nanocode_tui::{
     picker::{Picker, PickerItem},
     transcript::{CellKind, ToolStatus, Transcript},
 };
 
+use crate::rex::{self, LiveSessions};
+
 pub const PAGE: usize = 100;
+
+pub struct SessionPicker {
+    sessions: Vec<SessionSummary>,
+    lookup: Option<JoinHandle<Result<LiveSessions, rex::Error>>>,
+}
+
+impl Drop for SessionPicker {
+    fn drop(&mut self) {
+        if let Some(lookup) = &self.lookup {
+            lookup.abort();
+        }
+    }
+}
+
+impl SessionPicker {
+    pub(crate) fn session_id(&self, index: usize) -> Option<&str> {
+        self.sessions
+            .get(index)
+            .map(|session| session.record.session_id.as_str())
+    }
+
+    pub(crate) async fn refresh_live(&mut self, picker: &mut Picker) -> bool {
+        let Some(lookup) = &mut self.lookup else {
+            return std::future::pending().await;
+        };
+        let result = lookup.await;
+        self.lookup = None;
+        let live = match result {
+            Ok(Ok(live)) => live,
+            Ok(Err(error)) => {
+                nanocode_trace::warn!(target: "nanocode", %error, "could not list live Rex sessions");
+                return false;
+            }
+            Err(error) => {
+                nanocode_trace::warn!(target: "nanocode", %error, "Rex session lookup task failed");
+                return false;
+            }
+        };
+        picker.update_details(|index, detail| {
+            let windows = live
+                .windows(self.session_id(index)?)
+                .map(|window| format!("Rex tab {window:?}"))
+                .collect::<Vec<_>>();
+            (!windows.is_empty()).then(|| format!("{} · {detail}", windows.join(" · ")))
+        })
+    }
+}
 
 pub fn age(updated_at_ms: u64) -> String {
     let now = SystemTime::now()
@@ -45,7 +95,7 @@ pub fn model(record: &nanocode::durability::SessionRecord) -> String {
     }
 }
 
-pub fn picker(sessions: &[SessionSummary]) -> Picker {
+pub fn picker(sessions: Vec<SessionSummary>) -> (SessionPicker, Picker) {
     let items = sessions
         .iter()
         .map(|session| {
@@ -57,20 +107,11 @@ pub fn picker(sessions: &[SessionSummary]) -> Picker {
             ))
         })
         .collect();
-    Picker::new("Resume session", items)
+    let picker = Picker::new("Resume session", items)
         .filterable()
-        .footer("type to filter · enter resume · esc cancel")
-}
-
-pub fn session_at<'a>(
-    sessions: &'a [SessionSummary],
-    picker: &Picker,
-    index: usize,
-) -> Option<&'a SessionSummary> {
-    let item = picker.items().get(index)?;
-    sessions
-        .iter()
-        .find(|session| item.detail.ends_with(&session.record.session_id))
+        .footer("type to filter · enter resume · esc cancel");
+    let lookup = rex::current_block().map(|_| nanocode_platform::spawn_task(rex::live_sessions()));
+    (SessionPicker { sessions, lookup }, picker)
 }
 
 pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {

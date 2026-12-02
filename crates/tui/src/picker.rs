@@ -201,6 +201,33 @@ impl Picker {
         self.selected.map(|position| self.visible[position])
     }
 
+    pub fn update_details(
+        &mut self,
+        mut update: impl FnMut(usize, &str) -> Option<String>,
+    ) -> bool {
+        let selected = self.selected();
+        let offset = self.offset;
+        let mut changed = false;
+        for (index, item) in self.items.iter_mut().enumerate() {
+            if let Some(detail) = update(index, &item.detail)
+                && detail != item.detail
+            {
+                item.detail = detail;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refilter();
+            if let Some(position) = selected
+                .and_then(|selected| self.visible.iter().position(|index| *index == selected))
+            {
+                self.selected = Some(position);
+                self.offset = offset;
+            }
+        }
+        changed
+    }
+
     fn refilter(&mut self) {
         let mut groups = vec![(None, Vec::new())];
         for (index, item) in self.items.iter().enumerate() {
