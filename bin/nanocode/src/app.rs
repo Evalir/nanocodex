@@ -2333,6 +2333,11 @@ impl App {
         if !(control && key.code == KeyCode::Char('c')) && self.quit_armed.take().is_some() {
             self.status = None;
         }
+        if control && key.code == KeyCode::Char('z') {
+            self.esc_armed = None;
+            self.suspend();
+            return;
+        }
         if self.overlay.is_some() {
             self.overlay_key(key);
             return;
@@ -2390,7 +2395,6 @@ impl App {
             KeyCode::Char('d') if control && self.composer.is_empty() && !busy => {
                 self.quit = true;
             }
-            KeyCode::Char('z') if control => self.suspend(),
             KeyCode::Char('z') if alt => self.restore_draft(),
             KeyCode::Esc if self.composer.clear_selection() => {}
             KeyCode::Esc if self.panes.side_active() => self.side_escape(),
@@ -2587,7 +2591,17 @@ impl App {
 
     #[cfg(unix)]
     fn suspend(&mut self) {
-        if let Err(error) = nanocode_sys::unix::signal::raise(nanocode_sys::libc::SIGTSTP) {
+        use nanocode_sys::unix::{process_group, session_of, signal};
+
+        let result = match session_of(0) {
+            Ok(session) if process_group() == session => {
+                self.flash("to suspend, start nanocode from a shell with job control");
+                return;
+            }
+            Ok(_) => signal::raise(nanocode_sys::libc::SIGTSTP),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
             self.flash(format!("suspend failed: {error}"));
         }
     }
