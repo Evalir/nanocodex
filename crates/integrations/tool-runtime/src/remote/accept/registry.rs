@@ -290,7 +290,7 @@ struct Runtime {
     client: RemoteClient,
     catalog: Arc<RemoteCatalog>,
     resumes: Option<String>,
-    recorded: String,
+    recorded: Arc<str>,
     redial: Arc<Redial>,
     socket: Option<u64>,
 }
@@ -392,6 +392,22 @@ fn greeting(catalog: &RemoteCatalog) -> RemoteFrame {
         version: catalog.version.clone(),
         host: catalog.host.clone(),
     }
+}
+
+fn runtime_scope(recorded: &str) -> nanocode_digest::Hex {
+    nanocode_digest::blake3(recorded.as_bytes()).to_hex()
+}
+
+fn trace_recovery(record: Option<&PendingRequest>, outcome: &str) {
+    nanocode_trace::info!(
+        stage = "hand.request.recovery",
+        hand = record.map(|record| record.key.as_str()),
+        runtime_scope =
+            record.map(|record| nanocode_trace::field::display(runtime_scope(&record.runtime))),
+        request_id = record.map(|record| record.id),
+        outcome,
+        "hand request recovery completed"
+    );
 }
 
 fn from_hand(message: String) -> CodeModeHostError {
@@ -551,14 +567,26 @@ impl Acceptor {
         if !redial.swap(Arc::clone(wire)) {
             return false;
         }
-        self.runtimes.update(|runtimes| {
+        let resumed = self.runtimes.update(|runtimes| {
             if let Some(runtime) = runtimes.get_mut(key)
                 && Arc::ptr_eq(&runtime.redial, &redial)
             {
                 runtime.socket = Some(socket);
                 runtime.catalog = Arc::clone(catalog);
+                true
+            } else {
+                false
             }
         });
+        if resumed {
+            nanocode_trace::info!(
+                stage = "hand.runtime.resumed",
+                hand = key,
+                runtime_scope = %runtime_scope(resumes),
+                socket_id = socket,
+                "hand resumed on a new socket"
+            );
+        }
         self.announce(key);
         true
     }
@@ -619,7 +647,7 @@ impl Acceptor {
             client,
             catalog,
             resumes,
-            recorded,
+            recorded: recorded.into(),
             redial: Arc::clone(&redial),
             socket: Some(socket_id),
         };
@@ -636,6 +664,14 @@ impl Acceptor {
         };
         if let Some(old) = replaced {
             old.redial.close();
+            nanocode_trace::info!(
+                stage = "hand.runtime.replaced",
+                hand = key.as_str(),
+                runtime_scope = %runtime_scope(&entry.recorded),
+                previous_runtime_scope = %runtime_scope(&old.recorded),
+                socket_id,
+                "hand installed a replacement runtime"
+            );
         }
         self.bind(&key, &entry.client);
         for (_, reply) in resumed {
@@ -655,13 +691,23 @@ impl Acceptor {
     }
 
     fn dropped(&self, key: &str, socket: u64) {
-        self.runtimes.update(|runtimes| {
-            if let Some(runtime) = runtimes.get_mut(key)
-                && runtime.socket == Some(socket)
-            {
-                runtime.socket = None;
+        let dropped = self.runtimes.update(|runtimes| {
+            let runtime = runtimes.get_mut(key)?;
+            if runtime.socket != Some(socket) {
+                return None;
             }
+            runtime.socket = None;
+            Some(Arc::clone(&runtime.recorded))
         });
+        if let Some(recorded) = dropped {
+            nanocode_trace::info!(
+                stage = "hand.socket.dropped",
+                hand = key,
+                runtime_scope = %runtime_scope(&recorded),
+                socket_id = socket,
+                "hand socket dropped"
+            );
+        }
         self.changes.bump();
     }
 
@@ -682,7 +728,7 @@ impl Acceptor {
         self.changes.bump();
     }
 
-    fn recorded_runtime(&self, key: &str) -> Option<String> {
+    fn recorded_runtime(&self, key: &str) -> Option<Arc<str>> {
         self.runtimes
             .read(|runtimes| runtimes.get(key).map(|runtime| runtime.recorded.clone()))
     }
@@ -691,7 +737,7 @@ impl Acceptor {
         let (client, socket) = self.runtimes.read(|runtimes| {
             let runtime = runtimes
                 .get(&record.key)
-                .filter(|runtime| runtime.recorded == record.runtime)?;
+                .filter(|runtime| runtime.recorded.as_ref() == record.runtime)?;
             Some((runtime.client.clone(), runtime.socket?))
         })?;
         client.probe(record.id).ok()?;
@@ -707,34 +753,49 @@ impl Acceptor {
         let mut changes = self.changes();
         let mut away = None;
         let mut probed = None;
-        loop {
-            let record = self
-                .requests
-                .find(session_id, call_id)
-                .await
-                .map_err(CodeModeHostError::new)?;
-            let Some(record) = record else {
-                return Err(CodeModeHostError::unsent(NOT_RECORDED));
+        let mut request = None;
+        let (outcome, result) = loop {
+            let record = match self.requests.find(session_id, call_id).await {
+                Ok(Some(record)) => request.insert(record),
+                Ok(None) => break ("not_recorded", Err(CodeModeHostError::unsent(NOT_RECORDED))),
+                Err(error) => break ("ledger_error", Err(CodeModeHostError::new(error))),
             };
-            if let Some(reply) = record.reply {
-                return reply.map_err(from_hand);
+            if let Some(reply) = record.reply.take() {
+                let (outcome, result) = match reply.map_err(from_hand) {
+                    Ok(value) => ("reply_recovered", Ok(value)),
+                    Err(error) if error.is_unsent() => ("not_dispatched", Err(error)),
+                    Err(error) => ("hand_error", Err(error)),
+                };
+                break (outcome, result);
             }
-            let deadline = match self.recorded_runtime(&record.key) {
-                Some(runtime) if runtime == record.runtime => {
+            let (deadline, expiry) = match self.recorded_runtime(&record.key) {
+                Some(runtime) if runtime.as_ref() == record.runtime => {
                     away = None;
                     let socket = self.runtimes.read(|runtimes| {
                         runtimes.get(&record.key).and_then(|runtime| runtime.socket)
                     });
                     if socket.is_some() && socket != probed {
-                        probed = self.probe(&record).or(probed);
+                        probed = self.probe(record).or(probed);
                     }
-                    self.options
-                        .operation_timeout
-                        .map(|timeout| started + timeout)
+                    (
+                        self.options
+                            .operation_timeout
+                            .map(|timeout| started + timeout),
+                        "operation_timeout",
+                    )
                 }
-                Some(_) => return Err(CodeModeHostError::new(HAND_RESTARTED)),
-                None => Some(
-                    *away.get_or_insert_with(nanocode_platform::now) + self.options.reconnect_grace,
+                Some(_) => {
+                    break (
+                        "runtime_replaced",
+                        Err(CodeModeHostError::new(HAND_RESTARTED)),
+                    );
+                }
+                None => (
+                    Some(
+                        *away.get_or_insert_with(nanocode_platform::now)
+                            + self.options.reconnect_grace,
+                    ),
+                    "reconnect_grace_elapsed",
                 ),
             };
             let Some(deadline) = deadline else {
@@ -743,10 +804,12 @@ impl Acceptor {
             };
             let left = deadline.saturating_duration_since(nanocode_platform::now());
             if left.is_zero() {
-                return Err(CodeModeHostError::new(NOT_ANSWERED));
+                break (expiry, Err(CodeModeHostError::new(NOT_ANSWERED)));
             }
             drop(nanocode_platform::timeout(left, changes.changed()).await);
-        }
+        };
+        trace_recovery(request.as_ref(), outcome);
+        result
     }
 }
 

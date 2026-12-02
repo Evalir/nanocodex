@@ -1452,6 +1452,7 @@ name = "nanocode-tool-runtime"
 version = "0.7.0"
 dependencies = [
  "nanocode-code-mode",
+ "nanocode-digest",
  "nanocode-durability-core",
  "nanocode-executor",
  "nanocode-home",
