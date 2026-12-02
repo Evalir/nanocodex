@@ -1,3 +1,5 @@
+use nanocode_tui::ui::widgets::{Paragraph, Widget, Wrap};
+
 use super::*;
 
 #[inline(never)]
@@ -30,7 +32,7 @@ pub(super) fn interactive(
                     .into(),
             );
         }
-        let terminal = nanocode_tui::terminal::TerminalSession::enter(
+        let mut terminal = nanocode_tui::terminal::TerminalSession::enter(
             nanocode_tui::terminal::TerminalOptions {
                 mouse_capture: !args.no_mouse,
                 keyboard_enhancement: true,
@@ -46,7 +48,20 @@ pub(super) fn interactive(
                 },
             },
         )?;
-        let prepared = prepare(&args, clients, &mut |_| {}, false).await?;
+        let prepared = prepare(
+            &args,
+            clients,
+            &mut |message| {
+                terminal.draw(|frame| {
+                    Paragraph::new(message)
+                        .wrap(Wrap::default())
+                        .render(frame.area(), frame.buffer_mut());
+                })?;
+                Ok(())
+            },
+            false,
+        )
+        .await?;
         let (resume, pick_session) = match args.resume.as_deref() {
             Some("") => Ok((None, true)),
             Some(wanted) => resumed_session(&prepared.host, wanted)
@@ -95,6 +110,7 @@ pub(super) fn interactive(
                 reload,
                 reload_path: args.reload_state,
                 runner_events: prepared.runner_events,
+                tab_notice: prepared.tab_notice,
                 last_session,
             },
             terminal,

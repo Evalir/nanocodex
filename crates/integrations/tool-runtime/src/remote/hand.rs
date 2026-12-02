@@ -485,29 +485,38 @@ impl Hand {
                     events(HandEvent::Listening {
                         endpoint: format!("ws://{}/", listener.local_addr().map_err(error)?),
                     });
-                    let mut connections: nanocode_executor::JoinSet<Result<(), CodeModeHostError>> =
-                        nanocode_executor::JoinSet::new();
+                    let mut connections = nanocode_executor::JoinSet::new();
+                    let (report, mut reports) = mpsc::unbounded_channel();
                     loop {
                         nanocode_sync::select! {
+                            Some(event) = reports.recv() => events(event),
                             Some(finished) = connections.join_next(), if !connections.is_empty() => {
-                                let reason = match finished {
-                                    Ok(Ok(())) => "the brain closed the connection".into(),
-                                    Ok(Err(issue)) => issue.to_string(),
-                                    Err(issue) => issue.to_string(),
-                                };
-                                events(HandEvent::Disconnected { reason });
+                                if let Err(issue) = finished {
+                                    events(HandEvent::Disconnected { reason: issue.to_string() });
+                                }
                             }
                             accepted = listener.accept() => match accepted {
                                 Ok((stream, peer)) => {
-                                    events(HandEvent::BrainConnected { peer });
+                                    nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
+                                        %peer, "hand listener accepted a TCP connection");
                                     let token = self.token.clone();
                                     let directory = directory.clone();
                                     let tools = self.tools.clone();
                                     let options = options.clone();
                                     let activity = self.activity.clone();
                                     let meter = meter.clone();
+                                    let report = report.clone();
                                     nanocode_platform::spawn_joined(&mut connections, async move {
-                                        serve_tracked_stream(stream, &token, &directory, tools, policy, options, activity, meter).await
+                                        let connected = || { let _ = report.send(HandEvent::BrainConnected { peer }); };
+                                        let result = serve_tracked_stream(
+                                            stream, &token, &directory, tools, policy, options,
+                                            activity, meter, connected,
+                                        ).await;
+                                        let reason = match result {
+                                            Ok(()) => format!("the brain at {peer} closed the connection"),
+                                            Err(issue) => format!("{peer}: {issue}"),
+                                        };
+                                        let _ = report.send(HandEvent::Disconnected { reason });
                                     });
                                 }
                                 Err(issue) => events(HandEvent::Disconnected { reason: issue.to_string() }),

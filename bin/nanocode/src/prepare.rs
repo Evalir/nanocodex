@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn prepare<'a>(
     args: &'a SessionArgs,
     clients: ModelClients,
-    notify: &'a mut (dyn FnMut(&str) + Send),
+    notify: &'a mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
 ) -> nanocode_sync::future::BoxFuture<'a, Result<Prepared>> {
     Box::pin(async move {
@@ -156,6 +156,10 @@ pub(super) fn prepare<'a>(
             nanocode_process::set_time_limit(std::time::Duration::from_secs(time_limit));
         }
         let runner_configs = host::runner_configs(&args.remote)?;
+        let tab_notice = runner_configs.tab.as_deref().map(host::tab_notice);
+        if let Some(message) = &tab_notice {
+            notify(message)?;
+        }
         let config = HostConfig {
             workspace,
             store,
@@ -167,7 +171,6 @@ pub(super) fn prepare<'a>(
             },
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
-            tab: runner_configs.tab,
             gateway,
             google: args.google.resolved_config().await?,
             clients,
@@ -221,11 +224,10 @@ pub(super) fn prepare<'a>(
                 false => failures.join("; ").into(),
             });
         }
-        for server in host.runtime.runner_servers() {
-            notify(&host::listener_notice(&server));
-        }
-        if let Some(link) = &host.config.tab {
-            notify(&host::tab_notice(link));
+        if headless {
+            for server in host.runtime.runner_servers() {
+                notify(&host::listener_notice(&server))?;
+            }
         }
         Ok(Prepared {
             host,
@@ -235,6 +237,7 @@ pub(super) fn prepare<'a>(
             tier,
             home,
             runner_events,
+            tab_notice,
         })
     })
 }

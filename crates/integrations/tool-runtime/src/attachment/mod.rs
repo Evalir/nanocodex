@@ -19,6 +19,28 @@ pub use protocol::{
 pub(crate) fn reconnect_delay(backoff: &mut std::time::Duration) -> std::time::Duration {
     driver::Failure::Transport.delay(backoff, None)
 }
+
+fn websocket_upgrade_error(failure: impl fmt::Display) -> AttachmentError {
+    AttachmentError::Transport(format!("runner WebSocket upgrade: {failure}").into())
+}
+
+fn dial_upgrade_error(failure: nanocode_websocket::Error) -> AttachmentError {
+    match &failure {
+        nanocode_websocket::Error::Http(response)
+            if matches!(response.status().as_u16(), 401 | 403) =>
+        {
+            AttachmentError::Authentication(
+                format!("runner rejected the bearer credential: {failure}").into(),
+            )
+        }
+        _ => websocket_upgrade_error(failure),
+    }
+}
+
+fn catalog_wait_error(failure: impl fmt::Display) -> AttachmentError {
+    AttachmentError::Transport(format!("waiting for runner catalog: {failure}").into())
+}
+
 pub use nanocode_tool_host::attachment::{
     AttachmentCallOutcome, AttachmentError, ProcessRouteStore, RemoteMode, RunnerRouting,
 };

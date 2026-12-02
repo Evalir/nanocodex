@@ -30,6 +30,7 @@ pub(super) fn exec(
             clients,
             &mut |message| {
                 eprintln!("nanocode: {message}");
+                Ok(())
             },
             true,
         )

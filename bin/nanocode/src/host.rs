@@ -522,7 +522,6 @@ pub struct HostConfig {
     pub subagents: Subagents,
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
-    pub tab: Option<String>,
     pub gateway: Option<Gateway>,
     pub google: nanocode::antigravity::GoogleConfig,
     pub clients: ModelClients,
@@ -1167,7 +1166,8 @@ const HAND_PAGE: &str = "https://nanocode.xyz/hand";
 
 pub fn tab_notice(link: &str) -> String {
     format!(
-        "Make a browser tab this session's hand: open {link} and click Attach. The session starts once the tab attaches."
+        "Make a browser tab this session's hand. Open the link and click Attach. \
+         The session starts once the tab attaches.\n{link}"
     )
 }
 

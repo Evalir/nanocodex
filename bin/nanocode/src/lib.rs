@@ -448,12 +448,13 @@ struct Prepared {
     tier: ServiceTier,
     home: PathBuf,
     runner_events: nanocode_sync::mpsc::UnboundedReceiver<nanocode::RunnerEvent>,
+    tab_notice: Option<String>,
 }
 
 async fn prepare(
     args: &SessionArgs,
     clients: ModelClients,
-    notify: &mut (dyn FnMut(&str) + Send),
+    notify: &mut (dyn FnMut(&str) -> Result<()> + Send),
     headless: bool,
 ) -> Result<Prepared> {
     prepare::prepare(args, clients, notify, headless).await

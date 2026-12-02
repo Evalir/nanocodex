@@ -291,10 +291,10 @@ impl RemoteRunner {
         let first =
             match nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, transport.next())
                 .await
-                .map_err(transport_error)?
+                .map_err(super::catalog_wait_error)?
             {
                 Some(Ok(text)) => text,
-                Some(Err(error)) => return Err(transport_error(error)),
+                Some(Err(error)) => return Err(super::catalog_wait_error(error)),
                 None => {
                     return Err(AttachmentError::Transport(
                         "runner closed before publishing its catalog".into(),
@@ -1366,7 +1366,7 @@ impl RemoteRunner {
                             .map(|(socket, _)| (socket, None))
                         }
                     };
-                    match connected {
+                    let failure = match connected {
                         Ok((socket, first)) => {
                             let mut frames = socket.with(|text: String| future::ready(Ok::<_, nanocode_websocket::Error>(Message::text(text)))).filter_map(|message| future::ready(match message {
                             Ok(Message::Text(text)) => Some(Ok(text.to_string())),
@@ -1377,7 +1377,11 @@ impl RemoteRunner {
                         }));
                             let served = match first {
                                 Some(first) => runner.serve_catalog(first, &mut frames).await,
-                                None => runner.serve(&mut frames).await,
+                                None => {
+                                    nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
+                                        runner = runner.namespace(), "waiting for runner catalog after WebSocket upgrade");
+                                    runner.serve(&mut frames).await
+                                }
                             };
                             if let Err(
                                 error @ (AttachmentError::Catalog(_) | AttachmentError::Fenced(_)),
@@ -1386,25 +1390,29 @@ impl RemoteRunner {
                                 runner.inner.failure.send_replace(Some(error));
                                 return;
                             }
+                            served.err()
                         }
-                        Err(nanocode_websocket::Error::Http(response))
-                            if matches!(response.status().as_u16(), 401 | 403) =>
-                        {
-                            runner.inner.failure.send_replace(Some(
-                                AttachmentError::Authentication(
-                                    "runner rejected the bearer credential".into(),
-                                ),
-                            ));
-                            return;
+                        Err(cause) => {
+                            let failure = super::dial_upgrade_error(cause);
+                            if matches!(failure, AttachmentError::Authentication(_)) {
+                                runner.inner.failure.send_replace(Some(failure));
+                                return;
+                            }
+                            Some(failure)
                         }
-                        Err(error) => {
-                            nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %error, "runner connection failed")
-                        }
+                    };
+                    let delay = super::reconnect_delay(&mut backoff);
+                    let delay_ms = delay.as_millis();
+                    if let Some(failure) = failure {
+                        nanocode_trace::warn!(target: "nanocode_code_mode::attachment",
+                            runner = runner.namespace(), error = %failure, reconnect_delay_ms = delay_ms,
+                            "runner connection failed");
+                    } else {
+                        nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
+                            runner = runner.namespace(), reconnect_delay_ms = delay_ms,
+                            "runner connection closed");
                     }
-                    nanocode_platform::sleep(
-                        super::driver::Failure::Transport.delay(&mut backoff, None),
-                    )
-                    .await;
+                    nanocode_platform::sleep(delay).await;
                 }
             },
         )))

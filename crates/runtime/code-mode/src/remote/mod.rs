@@ -27,8 +27,9 @@ pub use compact::{
     encode_output_sharing_images, output_from_wire, output_to_wire,
 };
 pub use executors::{
-    CodeModeExecutors, ExecutorSelection, HandAuthorizer, HandCallDecision, HandRequestDecision,
-    HandRoute, HandsTool, PLACEMENT_INSTRUCTIONS, Placement,
+    CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection, ExecutorSnapshot,
+    HandAuthorizer, HandCallDecision, HandRequestDecision, HandRoute, HandsTool,
+    PLACEMENT_INSTRUCTIONS, Placement,
 };
 pub use hand::{
     BRAIN_DISCONNECTED, BusyItem, BusyKind, CALL_CANCELLED, DetachedObservers, ExecutorOptions,

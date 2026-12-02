@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt,
     sync::{Arc, Weak},
 };
 
@@ -20,6 +21,74 @@ use crate::{
 pub enum ExecutorSelection {
     Local,
     Executor(Arc<str>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutorReason {
+    ExplicitSession,
+    PromptHand,
+    OnlyHand,
+    Inherited,
+    Default,
+    Fallback,
+    Local,
+}
+
+impl fmt::Display for ExecutorReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::ExplicitSession => "explicit session",
+            Self::PromptHand => "prompt hand",
+            Self::OnlyHand => "only eligible script hand",
+            Self::Inherited => "inherited",
+            Self::Default => "default",
+            Self::Fallback => "fallback",
+            Self::Local => "local",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutorReadiness {
+    Ready,
+    WaitingForReplacement,
+    Disconnected,
+    ToolsOnly,
+}
+
+impl fmt::Display for ExecutorReadiness {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Ready => "ready",
+            Self::WaitingForReplacement => "waiting for a replacement hand",
+            Self::Disconnected => "disconnected",
+            Self::ToolsOnly => "tools only",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutorSnapshot {
+    target: Option<ExecutorSelection>,
+    reason: ExecutorReason,
+    readiness: ExecutorReadiness,
+}
+
+impl ExecutorSnapshot {
+    #[must_use]
+    pub const fn target(&self) -> Option<&ExecutorSelection> {
+        self.target.as_ref()
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> ExecutorReason {
+        self.reason
+    }
+
+    #[must_use]
+    pub const fn readiness(&self) -> ExecutorReadiness {
+        self.readiness
+    }
 }
 
 #[derive(Clone)]
@@ -106,12 +175,38 @@ impl Entered {
 #[derive(Clone, Default)]
 struct State {
     executors: BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
-    selections: nanocode_sync::Map<Box<str>, ExecutorSelection>,
+    selections: nanocode_sync::Map<Box<str>, SessionSelection>,
     default: Option<Arc<str>>,
     fallback: Option<Arc<str>>,
     awaiting: bool,
     sessions: nanocode_sync::Map<Box<str>, Session>,
     authorizer: Option<Arc<dyn HandAuthorizer>>,
+}
+
+#[derive(Clone)]
+enum SessionSelection {
+    Explicit(ExecutorSelection),
+    PromptHand(Arc<str>),
+    OnlyHand(Arc<str>),
+}
+
+impl SessionSelection {
+    const fn reason(&self) -> ExecutorReason {
+        match self {
+            Self::Explicit(_) => ExecutorReason::ExplicitSession,
+            Self::PromptHand(_) => ExecutorReason::PromptHand,
+            Self::OnlyHand(_) => ExecutorReason::OnlyHand,
+        }
+    }
+
+    const fn executor(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Explicit(ExecutorSelection::Local) => None,
+            Self::Explicit(ExecutorSelection::Executor(name))
+            | Self::PromptHand(name)
+            | Self::OnlyHand(name) => Some(name),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -139,34 +234,56 @@ impl State {
         self.sessions.get(session_id)?.backend.clone()
     }
 
-    fn resolve(&self, session_id: &str) -> ExecutorSelection {
-        self.selections
-            .get(session_id)
-            .or_else(|| {
-                self.root(session_id)
-                    .and_then(|root| self.selections.get(root))
-            })
-            .cloned()
-            .or_else(|| {
-                self.default
-                    .clone()
-                    .filter(|name| {
-                        self.executors
-                            .get(name)
-                            .is_none_or(|host| host.runs_cells())
-                    })
-                    .map(ExecutorSelection::Executor)
-            })
-            .or_else(|| self.fallback.clone().map(ExecutorSelection::Executor))
-            .unwrap_or(ExecutorSelection::Local)
+    fn session_selection(
+        &self,
+        session_id: Option<&str>,
+        root: Option<&str>,
+    ) -> Option<(&SessionSelection, ExecutorReason)> {
+        if let Some(selection) = session_id.and_then(|id| self.selections.get(id)) {
+            return Some((selection, selection.reason()));
+        }
+        Some((self.selections.get(root?)?, ExecutorReason::Inherited))
     }
 
-    fn awaits_replacement(&self, session_id: &str) -> bool {
+    fn resolve_selection(
+        &self,
+        selection: Option<(&SessionSelection, ExecutorReason)>,
+    ) -> (ExecutorSelection, ExecutorReason) {
+        if let Some((selection, reason)) = selection {
+            let selection = selection
+                .executor()
+                .map_or(ExecutorSelection::Local, |name| {
+                    ExecutorSelection::Executor(Arc::clone(name))
+                });
+            return (selection, reason);
+        }
+        if let Some(name) = self.default.as_ref().filter(|name| {
+            self.executors
+                .get(*name)
+                .is_none_or(|host| host.runs_cells())
+        }) {
+            return (
+                ExecutorSelection::Executor(Arc::clone(name)),
+                ExecutorReason::Default,
+            );
+        }
+        if let Some(name) = &self.fallback {
+            return (
+                ExecutorSelection::Executor(Arc::clone(name)),
+                ExecutorReason::Fallback,
+            );
+        }
+        (ExecutorSelection::Local, ExecutorReason::Local)
+    }
+
+    fn resolve(&self, session_id: &str) -> ExecutorSelection {
+        self.resolve_selection(self.session_selection(Some(session_id), self.root(session_id)))
+            .0
+    }
+
+    fn awaits_replacement(&self, has_session_selection: bool) -> bool {
         self.awaiting
-            && !self.selections.contains_key(session_id)
-            && !self
-                .root(session_id)
-                .is_some_and(|root| self.selections.contains_key(root))
+            && !has_session_selection
             && self
                 .default
                 .as_ref()
@@ -570,13 +687,7 @@ impl CodeModeExecutors {
 
     #[must_use]
     pub fn awaiting_replacement(&self) -> bool {
-        self.state.read(|state| {
-            state.awaiting
-                && state
-                    .default
-                    .as_ref()
-                    .is_none_or(|name| !state.executors.contains_key(name))
-        })
+        self.state.read(|state| state.awaits_replacement(false))
     }
 
     pub async fn replacement(&self) -> Option<(Arc<str>, Arc<dyn CodeModeHost>)> {
@@ -607,7 +718,10 @@ impl CodeModeExecutors {
             let notified = self.changed.notified();
             let mut notified = std::pin::pin!(notified);
             notified.as_mut().enable();
-            if !self.read(session_id, |state| state.awaits_replacement(session_id)) {
+            if !self.read(session_id, |state| {
+                let selection = state.session_selection(Some(session_id), state.root(session_id));
+                state.awaits_replacement(selection.is_some())
+            }) {
                 return self.placement(session_id);
             }
             notified.await;
@@ -680,12 +794,14 @@ impl CodeModeExecutors {
         }
     }
 
-    fn read<R>(&self, session_id: &str, read: impl Fn(&State) -> R) -> R {
-        let Some(session) = self
-            .session
+    fn entered_session(&self, session_id: &str) -> Option<&Entered> {
+        self.session
             .as_deref()
             .filter(|session| *session.session_id == *session_id)
-        else {
+    }
+
+    fn read<R>(&self, session_id: &str, read: impl Fn(&State) -> R) -> R {
+        let Some(session) = self.entered_session(session_id) else {
             return self.state.read(read);
         };
         loop {
@@ -759,9 +875,10 @@ impl CodeModeExecutors {
     pub fn select(&self, session_id: &str, selection: Option<ExecutorSelection>) {
         self.state.update(|state| match &selection {
             Some(selection) => {
-                state
-                    .selections
-                    .insert(session_id.into(), selection.clone());
+                state.selections.insert(
+                    session_id.into(),
+                    SessionSelection::Explicit(selection.clone()),
+                );
             }
             None => {
                 state.selections.remove(session_id);
@@ -778,24 +895,24 @@ impl CodeModeExecutors {
                     .get(name)
                     .is_none_or(|host| host.runs_cells())
             };
-            let hand = sender
+            let selection = sender
                 .filter(|sender| runs(sender))
-                .map(Arc::from)
+                .map(|name| SessionSelection::PromptHand(Arc::from(name)))
                 .or_else(|| {
                     let mut cells = state
                         .executors
                         .keys()
                         .filter(|name| runs(name) && state.fallback.as_deref() != Some(&***name));
                     match (state.default.is_none(), cells.next(), cells.next()) {
-                        (true, Some(only), None) => Some(Arc::clone(only)),
+                        (true, Some(only), None) => {
+                            Some(SessionSelection::OnlyHand(Arc::clone(only)))
+                        }
                         _ => None,
                     }
                 });
-            match hand {
-                Some(hand) => {
-                    state
-                        .selections
-                        .insert(session_id.into(), ExecutorSelection::Executor(hand));
+            match selection {
+                Some(selection) => {
+                    state.selections.insert(session_id.into(), selection);
                 }
                 None => {
                     state.selections.remove(session_id);
@@ -808,6 +925,42 @@ impl CodeModeExecutors {
     #[must_use]
     pub fn selection(&self, session_id: &str) -> ExecutorSelection {
         self.read(session_id, |state| state.resolve(session_id))
+    }
+
+    #[must_use]
+    pub fn selection_snapshot(&self, session_id: Option<&str>) -> ExecutorSnapshot {
+        self.state.read(|state| {
+            let root = session_id.and_then(|id| match self.entered_session(id) {
+                Some(session) => session.root.as_deref(),
+                None => state.root(id),
+            });
+            let override_selection = state.session_selection(session_id, root);
+            let (selection, reason) = state.resolve_selection(override_selection);
+            let readiness = if state.awaits_replacement(override_selection.is_some()) {
+                ExecutorReadiness::WaitingForReplacement
+            } else {
+                match &selection {
+                    ExecutorSelection::Local => ExecutorReadiness::Ready,
+                    ExecutorSelection::Executor(name) => match state.executors.get(name) {
+                        Some(host) if host.runs_cells() => ExecutorReadiness::Ready,
+                        Some(_) => ExecutorReadiness::ToolsOnly,
+                        None => ExecutorReadiness::Disconnected,
+                    },
+                }
+            };
+            let target = match (readiness, reason) {
+                (
+                    ExecutorReadiness::WaitingForReplacement,
+                    ExecutorReason::Local | ExecutorReason::Fallback,
+                ) => None,
+                _ => Some(selection),
+            };
+            ExecutorSnapshot {
+                target,
+                reason,
+                readiness,
+            }
+        })
     }
 
     #[must_use]
@@ -842,10 +995,9 @@ impl CodeModeExecutors {
 
     pub fn clear_selections(&self, name: &str) {
         self.state.update(|state| {
-            state.selections.retain(|_, selection| match selection {
-                ExecutorSelection::Executor(selected) => &**selected != name,
-                ExecutorSelection::Local => true,
-            });
+            state
+                .selections
+                .retain(|_, selection| selection.executor().map(AsRef::as_ref) != Some(name));
             if state.default.as_deref() == Some(name) {
                 state.default = None;
             }

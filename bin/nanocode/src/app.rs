@@ -326,6 +326,7 @@ pub struct Launch {
     pub reload: Option<reload::State>,
     pub reload_path: Option<PathBuf>,
     pub runner_events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
+    pub tab_notice: Option<String>,
     pub last_session: crate::slash::LastSession,
 }
 
@@ -585,15 +586,17 @@ fn runner_status_label(status: &RunnerStatus) -> String {
     }
 }
 
-fn runner_info(info: &RunnerInfo) -> String {
+fn runner_info(info: &RunnerInfo, runs_cells: Option<bool>) -> String {
     let workspace = info
         .workspace
         .as_ref()
         .map(|workspace| workspace.display().to_string())
         .unwrap_or_else(|| "pending workspace".into());
-    let kind = match info.protocol {
-        RunnerProtocol::Tools => "tool runner",
-        RunnerProtocol::CodeMode => "hand",
+    let kind = match (info.protocol, runs_cells) {
+        (RunnerProtocol::CodeMode, Some(true)) => "script-capable hand",
+        (RunnerProtocol::CodeMode, Some(false)) => "tools-only hand",
+        (RunnerProtocol::CodeMode, None) => "hand",
+        (RunnerProtocol::Tools, _) => "legacy mount",
     };
     format!(
         "{} {} ({kind}, {}, {:?}, {} tools, {workspace})",
@@ -612,7 +615,9 @@ fn forward_runners(
     nanocode_platform::spawn_task(async move {
         while let Some(event) = events.recv().await {
             let (level, message) = match event {
-                RunnerEvent::StatusChanged { info } => (NoticeLevel::Info, runner_info(&info)),
+                RunnerEvent::StatusChanged { info } => {
+                    (NoticeLevel::Info, runner_info(&info, None))
+                }
                 RunnerEvent::Failed { name, error } => {
                     (NoticeLevel::Error, format!("runner {name}: {error}"))
                 }
@@ -3198,6 +3203,54 @@ impl App {
         lines.join(" · ")
     }
 
+    fn runner_list(&self) -> String {
+        let pool = self.host.runtime.runner_pool();
+        let executors = pool.code_mode_executors();
+        let (label, snapshot) = match &self.agent {
+            Some(agent) => (
+                "Session exec target",
+                executors
+                    .for_session(
+                        agent.session_id(),
+                        &agent.session().lineage.root_session_id,
+                        None,
+                    )
+                    .selection_snapshot(Some(agent.session_id())),
+            ),
+            None => (
+                "New session exec target",
+                executors.selection_snapshot(None),
+            ),
+        };
+        let readiness = snapshot.readiness();
+        let placement = match snapshot.target() {
+            Some(target) => {
+                let target = match target {
+                    ExecutorSelection::Local => "this machine",
+                    ExecutorSelection::Executor(name) => name,
+                };
+                format!("{label} {target} ({}, {readiness})", snapshot.reason())
+            }
+            None => format!("{label} pending ({readiness})"),
+        };
+        let mut lines = vec![placement];
+        let runners = pool.list();
+        let servers = pool.servers();
+        if runners.is_empty() && servers.is_empty() {
+            lines.push("no runners or listeners".to_owned());
+        }
+        lines.extend(runners.iter().map(|runner| {
+            let runs_cells = executors.get(&runner.name).map(|host| host.runs_cells());
+            runner_info(runner, runs_cells)
+        }));
+        lines.extend(
+            servers
+                .iter()
+                .map(|server| format!("listening {}", server.endpoint())),
+        );
+        lines.join("\n")
+    }
+
     fn runner_command(&mut self, argument: &str) {
         let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "runner_command", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
         let Some(words) = shlex_words(argument) else {
@@ -3225,25 +3278,7 @@ impl App {
         let tx = self.tx.clone();
         match action {
             crate::commands::RunnerAction::List => {
-                let mut lines = runtime
-                    .list_runners()
-                    .iter()
-                    .map(runner_info)
-                    .collect::<Vec<_>>();
-                lines.extend(
-                    runtime
-                        .runner_servers()
-                        .iter()
-                        .map(|server| format!("listening {}", server.endpoint())),
-                );
-                self.notice(
-                    NoticeLevel::Info,
-                    if lines.is_empty() {
-                        "no runners or listeners".into()
-                    } else {
-                        lines.join("\n")
-                    },
-                );
+                self.notice(NoticeLevel::Info, self.runner_list());
             }
             crate::commands::RunnerAction::Connect {
                 url,
@@ -3281,7 +3316,7 @@ impl App {
                             }
                             (
                                 NoticeLevel::Info,
-                                format!("connected runner {}", runner_info(&info)),
+                                format!("connected runner {}", runner_info(&info, None)),
                             )
                         }
                         Err(error) => (

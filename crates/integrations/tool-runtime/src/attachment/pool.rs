@@ -1,6 +1,7 @@
 use super::{
     AttachmentError, AttachmentTarget, RemoteMode, RemoteRunner, RunnerConnection,
-    host::DialedSocket, routing::Route,
+    catalog_wait_error, dial_upgrade_error, host::DialedSocket, routing::Route,
+    websocket_upgrade_error,
 };
 use crate::{
     embedded::CodeModeHost,
@@ -567,7 +568,7 @@ impl RunnerPool {
             .state
             .read(|state| validate_registration(state, &config.name, config.mode))?;
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
-        let (socket, first) = dial(&target).await?;
+        let (socket, first) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
             let transport =
                 SocketTransport::established(socket, first, SocketPolicy::runner(), config.timeout)
@@ -1157,13 +1158,21 @@ async fn supervise(
                 }
             }
             Err(failure @ (AttachmentError::Transport(_) | AttachmentError::Timeout { .. })) => {
+                let delay = super::reconnect_delay(&mut backoff);
+                let delay_ms = delay.as_millis();
+                nanocode_trace::warn!(target: "nanocode_code_mode::attachment",
+                    runner = config.name, error = %failure, reconnect_delay_ms = delay_ms,
+                    "runner connection attempt failed");
                 if !reported {
-                    pool_handle.report_failure(config.name.clone(), failure.to_string());
+                    pool_handle.report_failure(
+                        config.name.clone(),
+                        format!("{failure}. Retrying in {delay_ms} ms"),
+                    );
                     reported = true;
                 }
                 started(Ok(()));
                 drop(pool_handle);
-                nanocode_platform::sleep(super::reconnect_delay(&mut backoff)).await;
+                nanocode_platform::sleep(delay).await;
             }
             Err(failure) => {
                 pool_handle.report_failure(config.name.clone(), failure.to_string());
@@ -1213,43 +1222,49 @@ fn executor_monitor(
     })
     .abort_handle()
 }
-async fn dial(target: &AttachmentTarget) -> Result<(DialedSocket, String), AttachmentError> {
+async fn dial(
+    target: &AttachmentTarget,
+    name: &str,
+) -> Result<(DialedSocket, String), AttachmentError> {
     use nanocode_websocket::IntoClientRequest;
     let mut request = target
         .endpoint()
         .as_str()
         .into_client_request()
-        .map_err(error)?;
+        .map_err(websocket_upgrade_error)?;
     let mut authorization =
         nanocode_http::types::HeaderValue::from_str(&format!("Bearer {}", target.bearer()))
-            .map_err(error)?;
+            .map_err(|failure| error(format!("encoding runner bearer credential: {failure}")))?;
     authorization.set_sensitive(true);
     request
         .headers_mut()
         .insert(nanocode_http::types::header::AUTHORIZATION, authorization);
     let connector = super::driver::tls_connector(&request)
         .await
-        .map_err(error)?;
+        .map_err(|failure| error(format!("preparing TLS for runner WebSocket: {failure}")))?;
     let (mut socket, _) = nanocode_platform::timeout(
         super::driver::HANDSHAKE_TIMEOUT,
         nanocode_websocket::connect_async_tls_with_config(request, None, true, connector),
     )
     .await
-    .map_err(error)?
-    .map_err(|failure| match failure {
-        nanocode_websocket::Error::Http(response)
-            if matches!(response.status().as_u16(), 401 | 403) =>
-        {
-            AttachmentError::Authentication("runner rejected the bearer credential".into())
-        }
-        failure => error(failure),
-    })?;
-    let first =
-        nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, first_text(&mut socket))
-            .await
-            .map_err(error)??;
+    .map_err(websocket_upgrade_error)?
+    .map_err(dial_upgrade_error)?;
+    nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
+        runner = name, "waiting for runner catalog after WebSocket upgrade");
+    let first = wait_for_catalog(&mut socket).await?;
     Ok((socket, first))
 }
+async fn wait_for_catalog<S>(
+    socket: &mut nanocode_websocket::WebSocketStream<S>,
+) -> Result<String, AttachmentError>
+where
+    S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
+{
+    nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, first_text(socket))
+        .await
+        .map_err(catalog_wait_error)?
+}
+
 async fn first_text<S>(
     socket: &mut nanocode_websocket::WebSocketStream<S>,
 ) -> Result<String, AttachmentError>
@@ -1257,10 +1272,16 @@ where
     S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
 {
     while let Some(message) = socket.next().await {
-        match message.map_err(error)? {
+        match message.map_err(catalog_wait_error)? {
             Message::Text(text) => return Ok(text.to_string()),
-            Message::Binary(_) => return Err(error("runner sent a binary frame")),
-            Message::Close(_) => break,
+            Message::Binary(_) => return Err(catalog_wait_error("runner sent a binary frame")),
+            Message::Close(Some(frame)) => {
+                return Err(error(format!(
+                    "runner closed before publishing its catalog (WebSocket close code {})",
+                    frame.code
+                )));
+            }
+            Message::Close(None) => break,
             _ => {}
         }
     }
@@ -1500,11 +1521,11 @@ async fn accept(
             _ = cancel.wait() => { connections.shutdown().await; return },
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
-                Ok((socket, _)) => {
+                Ok((socket, peer)) => {
                     let pool = pool.clone(); let token = token.clone(); let endpoint = endpoint.clone(); let workspace = workspace.clone();
                     nanocode_platform::spawn_joined(&mut connections, async move {
                         if let Err(error) = incoming(socket, pool.clone(), token, endpoint, timeout, mode, workspace).await {
-                            nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %error, "runner listener connection failed");
+                            nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %peer, %error, "runner listener connection failed");
                             if let Some(pool) = pool.upgrade() { pool.emit(RunnerEvent::Failed { name: String::new(), error: error.to_string() }); }
                         }
                     });
@@ -1564,8 +1585,15 @@ async fn incoming(
         nanocode_websocket::accept_hdr_async(stream, authenticate),
     )
     .await
-    .map_err(error)?
-    .map_err(error)?;
+    .map_err(websocket_upgrade_error)?
+    .map_err(|failure| match &failure {
+        nanocode_websocket::Error::Http(response)
+            if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED =>
+        {
+            error(format!("runner authentication failed: {failure}"))
+        }
+        _ => websocket_upgrade_error(failure),
+    })?;
     if refused.load(std::sync::atomic::Ordering::Relaxed) {
         let close = nanocode_websocket::CloseFrame {
             code: nanocode_websocket::CloseCode::Policy,
@@ -1575,13 +1603,14 @@ async fn incoming(
             nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, socket.close(Some(close)))
                 .await;
         return Err(AttachmentError::Authentication(
-            "invalid runner credential".into(),
+            format!(
+                "invalid runner credential (WebSocket close code {})",
+                CloseCode::Policy
+            )
+            .into(),
         ));
     }
-    let first =
-        nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, first_text(&mut socket))
-            .await
-            .map_err(error)??;
+    let first = wait_for_catalog(&mut socket).await?;
     if code_mode_catalog(&first) {
         return incoming_executor(socket, first, pool, endpoint, timeout, mode, workspace).await;
     }

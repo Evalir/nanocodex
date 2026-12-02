@@ -110,8 +110,8 @@ pub(super) fn run(
         for server in app.host.runtime.runner_servers() {
             app.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
         }
-        if let Some(link) = &app.host.config.tab {
-            app.notice(NoticeLevel::Info, crate::host::tab_notice(link));
+        if let Some(message) = launch.tab_notice {
+            app.notice(NoticeLevel::Info, message);
         }
         app.show_last_session(launch.last_session);
         forward_runners(launch.runner_events, app.tx.clone());

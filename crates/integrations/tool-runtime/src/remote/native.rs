@@ -439,7 +439,9 @@ async fn handshake(
 ) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
     validate_policy(policy)?;
     if bearer.is_empty() {
-        return Err(error("runner bearer must not be empty"));
+        return Err(error(
+            "runner authentication failed: runner bearer must not be empty",
+        ));
     }
     stream.set_nodelay(true).map_err(error)?;
     let refused = AtomicBool::new(false);
@@ -472,9 +474,8 @@ async fn handshake(
             refused.store(true, Ordering::Relaxed);
             Ok(response)
         } else {
-            let mut rejection = nanocode_websocket::server::ErrorResponse::new(Some(
-                "invalid runner credential".into(),
-            ));
+            let mut rejection =
+                nanocode_websocket::server::ErrorResponse::new(Some(REFUSED_CREDENTIAL.into()));
             *rejection.status_mut() = nanocode_http::types::StatusCode::UNAUTHORIZED;
             Err(rejection)
         }
@@ -488,15 +489,25 @@ async fn handshake(
         ),
     )
     .await
-    .map_err(error)?
-    .map_err(error)?;
+    .map_err(|issue| error(format!("runner WebSocket upgrade: {issue}")))?
+    .map_err(|issue| match &issue {
+        nanocode_websocket::Error::Http(response)
+            if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED =>
+        {
+            error(format!("runner authentication failed: {issue}"))
+        }
+        _ => error(format!("runner WebSocket upgrade: {issue}")),
+    })?;
     if refused.load(Ordering::Relaxed) {
         let close = nanocode_websocket::CloseFrame {
             code: nanocode_websocket::CloseCode::Policy,
             reason: REFUSED_CREDENTIAL.into(),
         };
         let _ = nanocode_platform::timeout(policy.request_timeout, socket.close(Some(close))).await;
-        return Err(error(REFUSED_CREDENTIAL));
+        return Err(error(format!(
+            "runner authentication failed: {REFUSED_CREDENTIAL} (WebSocket close code {})",
+            nanocode_websocket::CloseCode::Policy
+        )));
     }
     Ok(socket)
 }
@@ -1263,6 +1274,7 @@ pub async fn serve_accept(
         policy_options(policy),
         HandActivity::default(),
         None,
+        || {},
     )
     .await
 }
@@ -1282,6 +1294,7 @@ pub async fn serve_connect_with(
         options,
         HandActivity::default(),
         None,
+        || {},
     )
     .await
 }
@@ -1302,6 +1315,7 @@ pub async fn serve_stream(
         options,
         HandActivity::default(),
         None,
+        || {},
     )
     .await
 }
@@ -1318,11 +1332,16 @@ pub(super) async fn serve_tracked_stream(
     options: ExecutorOptions,
     activity: HandActivity,
     meter: Option<Arc<Meter>>,
+    heard: impl FnOnce() + Send,
 ) -> Result<(), CodeModeHostError> {
     let socket = handshake(stream, bearer, policy).await?;
-    serve_once(socket, workspace, tools, policy, options, activity, meter).await
+    serve_once(
+        socket, workspace, tools, policy, options, activity, meter, heard,
+    )
+    .await
 }
 
+#[expect(clippy::too_many_arguments, reason = "one connection's state")]
 async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocketStream<S>,
     workspace: &Path,
@@ -1331,6 +1350,7 @@ async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     options: ExecutorOptions,
     activity: HandActivity,
     meter: Option<Arc<Meter>>,
+    heard: impl FnOnce() + Send,
 ) -> Result<(), CodeModeHostError> {
     let core = hand_core(workspace.to_owned(), tools, options, activity);
     let served = serve(
@@ -1340,7 +1360,7 @@ async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         meter,
         Role::Current,
         None,
-        || {},
+        heard,
         || {},
     )
     .await;
