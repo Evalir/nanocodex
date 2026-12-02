@@ -29,6 +29,20 @@ nc
 
 In the terminal UI, `/default` saves the selected settings for future launches. `/default show` displays the saved settings.
 
+### Pair a hand
+
+Start with two terminals on one machine. In the nanocode session, enter `/hands listen 127.0.0.1:0` to open a listener on an available port.
+
+In the other terminal, substitute the printed URL and token. `--name` sets the hand's name, and `-C` sets its starting directory.
+
+```sh
+NANOCODE_RUNNER_TOKEN='<printed-token>' nanocode hand '<printed-url>' --name dev -C "$PWD"
+```
+
+Use `/hands` to check the connection, then `/hands select dev` to run the session's exec cells on that hand. `/hands select` switches back to local execution.
+
+The listener uses loopback. For a hand on another machine, use a `wss://` endpoint through a TLS proxy. To pair a browser tab, start with `nanocode --tab` and open the printed link.
+
 ## The SDK
 
 ```toml

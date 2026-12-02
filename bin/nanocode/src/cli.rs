@@ -630,15 +630,17 @@ const REMOTE: Group = Group::named(
         Argument::value("runner_connect", "WS_URL", Parser::Text)
             .long("runner-connect")
             .conflicts(&["runner_host"])
-            .help("Connect to a runner started with 'nanocode runner --listen'"),
+            .help("Dial a hand started with 'nanocode hand --listen ADDR'"),
         Argument::value("runner_host", "ADDR", Parser::SocketAddress)
             .long("runner-host")
-            .help("Listen for a runner started with 'nanocode runner --connect'"),
+            .help("Listen on a loopback address for a hand started with 'nanocode hand URL'"),
         Argument::value("runner_token", "RUNNER_TOKEN", Parser::Text)
             .long("runner-token")
             .env("NANOCODE_RUNNER_TOKEN")
             .hide_env_values()
-            .help("Shared secret authenticating the runner connection"),
+            .help(
+                "Shared credential. Required with --runner-connect. With --runner-host, the listener generates one if omitted",
+            ),
         Argument::value("runner_name", "RUNNER_NAME", Parser::Text)
             .long("runner-name")
             .help(
@@ -670,17 +672,17 @@ const HAND: Group = Group::named(
             .required_unless("listen")
             .conflicts(&["listen"])
             .help(
-                "Brain endpoint to dial, such as wss://<worker>/sessions/<name>/hands; the hand reconnects until the brain disconnects it",
+                "Brain WebSocket URL. With --runner-host or /hands listen, use the URL the brain prints",
             ),
         Argument::value("listen", "ADDR", Parser::SocketAddress)
             .long("listen")
-            .help("Listen on this loopback address for a brain to dial instead"),
+            .help("Listen on a loopback address for --runner-connect or /hands connect"),
         Argument::value("token", "TOKEN", Parser::Text)
             .long("token")
             .env("NANOCODE_RUNNER_TOKEN")
             .hide_env_values()
             .required()
-            .help("Shared secret presented to or required from the brain"),
+            .help("Use the same credential on the brain and the hand"),
         Argument::value("name", "NAME", Parser::Text)
             .long("name")
             .help("Hand name (defaults to this machine's host name)"),
