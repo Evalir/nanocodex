@@ -8,7 +8,7 @@ use nanocode_sync::Atom;
 
 use serde_json::{Value, json};
 
-use super::HandPermission;
+use super::{HandDescription, HandPermission};
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult,
     embedded::{
@@ -440,7 +440,7 @@ fn disconnected(name: &str) -> CodeModeHostError {
 
 pub const PLACEMENT_INSTRUCTIONS: &str = "Code Mode scripts run on one machine: the hand that sent the prompt, the only attached hand, or the session's configured executor. Inside a script any tool call runs on another attached hand when its arguments include hand: \"<name>\", so one script can work on several machines at once, for example with Promise.all; tools.hands() lists them. Relative paths resolve from each hand's working directory; query pwd through the shell when an absolute path is needed.";
 
-const HANDS_DESCRIPTION: &str = "List the hands attached to this session: whole machines, each with its own files, processes and tools. `hands` names them, `here` names the hand this script runs on, or is null on the brain's own machine, and `about` describes each: its platform, shell and OS version, working directory, tools, and capabilities such as a phone's photos or a browser's location, each with a `permission` of granted, prompt or denied. Inside exec, any tool call runs on another hand when its arguments include `hand: \"<name>\"`, for example `await Promise.all(names.map(hand => tools.exec_command({ cmd: \"uptime\", hand })))`; a freeform tool takes `{ input, hand }`. Calls without `hand` run where the script runs. Naming a hand that is not attached fails without running anything, and a hand lost mid-call leaves that call's outcome unknown. A capability whose permission is prompt needs the hand's user to allow it: `tools.hands({ request: { hand, capability, reason } })` asks them, with `reason` shown to them, and answers the new permission; a capability's tools may also ask on their first call. A hand whose `about` says `tools_only`, such as a browser tab or a phone, runs no scripts: call its tools with `hand` from a script that runs elsewhere. A machine that only runs scripts and has no tools or capabilities of its own is not a hand to call: it is listed only when it is `here`.";
+const HANDS_DESCRIPTION: &str = "List the hands attached to this session: whole machines, each with its own files, processes and tools. `hands` names them, `here` names the hand this script runs on, or is null on the brain's own machine, and `about` describes each: its platform, shell and OS version, working directory, tools, and capabilities such as a phone's photos or a browser's location, each with a `permission` of granted, prompt or denied. For a hand with reported permissions, `permission_source` is `live` after a successful refresh or `last_advertised` when a failed refresh leaves the catalog permissions in use. Inside exec, any tool call runs on another hand when its arguments include `hand: \"<name>\"`, for example `await Promise.all(names.map(hand => tools.exec_command({ cmd: \"uptime\", hand })))`; a freeform tool takes `{ input, hand }`. Calls without `hand` run where the script runs. Naming a hand that is not attached fails without running anything, and a hand lost mid-call leaves that call's outcome unknown. A capability whose permission is prompt needs the hand's user to allow it: `tools.hands({ request: { hand, capability, reason } })` asks them, with `reason` shown to them, and answers the new permission; a capability's tools may also ask on their first call. A hand whose `about` says `tools_only`, such as a browser tab or a phone, runs no scripts: call its tools with `hand` from a script that runs elsewhere. A machine that only runs scripts and has no tools or capabilities of its own is not a hand to call: it is listed only when it is `here`.";
 
 struct ExecutorCalls {
     state: Weak<Atom<State>>,
@@ -519,6 +519,77 @@ impl HandCalls for ExecutorCalls {
             }
             self.call(hand, name, input, context).await
         })
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PermissionSource {
+    Live,
+    LastAdvertised,
+}
+
+#[derive(serde::Serialize)]
+struct HandInventory {
+    #[serde(flatten)]
+    description: HandDescription,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_source: Option<PermissionSource>,
+}
+
+impl HandInventory {
+    async fn describe(host: &dyn CodeModeHost) -> Option<Self> {
+        let mut description = host.describe()?;
+        let permission_source = if description.capabilities.is_empty() {
+            None
+        } else {
+            let source = match host.capabilities().await {
+                Ok(capabilities) => {
+                    description.capabilities = capabilities;
+                    PermissionSource::Live
+                }
+                Err(_) => PermissionSource::LastAdvertised,
+            };
+            (!description.capabilities.is_empty()).then_some(source)
+        };
+        Some(Self {
+            description,
+            permission_source,
+        })
+    }
+}
+
+async fn hand_inventory(
+    executors: &BTreeMap<Arc<str>, Arc<dyn CodeModeHost>>,
+    here: Value,
+) -> Value {
+    let described =
+        nanocode_sync::future::join_all(executors.iter().map(|(name, host)| async move {
+            (name.to_string(), HandInventory::describe(&**host).await)
+        }))
+        .await;
+    let described = described
+        .into_iter()
+        .filter(|(name, inventory)| {
+            here.as_str() == Some(name.as_str())
+                || inventory.as_ref().is_none_or(|inventory| {
+                    let description = &inventory.description;
+                    !description.tools.is_empty() || !description.capabilities.is_empty()
+                })
+        })
+        .collect::<Vec<_>>();
+    let names = described
+        .iter()
+        .map(|(name, _)| Value::String(name.clone()))
+        .collect::<Vec<_>>();
+    let about = described
+        .into_iter()
+        .filter_map(|(name, inventory)| Some((name, serde_json::to_value(inventory?).ok()?)))
+        .collect::<serde_json::Map<_, _>>();
+    if about.is_empty() {
+        json!({"hands": names, "here": here})
+    } else {
+        json!({"hands": names, "here": here, "about": about})
     }
 }
 
@@ -610,42 +681,7 @@ impl Tool for HandsTool {
                     json!({"hand": hand, "capability": capability, "permission": permission});
                 return Ok(ToolOutput::json(&result).with_structured_result(result));
             }
-            let described =
-                nanocode_sync::future::join_all(executors.iter().map(|(name, host)| async move {
-                    let mut description = host.describe();
-                    if let Some(description) = &mut description
-                        && !description.capabilities.is_empty()
-                        && let Ok(capabilities) = host.capabilities().await
-                    {
-                        description.capabilities = capabilities;
-                    }
-                    (name.to_string(), description)
-                }))
-                .await;
-            let described = described
-                .into_iter()
-                .filter(|(name, description)| {
-                    here.as_str() == Some(name.as_str())
-                        || description.as_ref().is_none_or(|description| {
-                            !description.tools.is_empty() || !description.capabilities.is_empty()
-                        })
-                })
-                .collect::<Vec<_>>();
-            let names = described
-                .iter()
-                .map(|(name, _)| Value::String(name.clone()))
-                .collect::<Vec<_>>();
-            let about = described
-                .into_iter()
-                .filter_map(|(name, description)| {
-                    Some((name, serde_json::to_value(description?).ok()?))
-                })
-                .collect::<serde_json::Map<_, _>>();
-            let result = if about.is_empty() {
-                json!({"hands": names, "here": here})
-            } else {
-                json!({"hands": names, "here": here, "about": about})
-            };
+            let result = hand_inventory(&executors, here).await;
             Ok(ToolOutput::json(&result).with_structured_result(result))
         })
     }
