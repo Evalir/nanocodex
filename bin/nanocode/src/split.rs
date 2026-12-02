@@ -11,6 +11,7 @@ pub struct Split {
 }
 
 enum Backend {
+    Rex(String),
     Tmux(Option<OsString>),
     Zellij,
     WezTerm(OsString),
@@ -20,6 +21,8 @@ enum Backend {
     MacApp(&'static str, &'static [&'static str]),
     Window(&'static str, &'static [&'static str]),
 }
+
+const REX: &str = if cfg!(windows) { "rex.exe" } else { "rex" };
 
 const MAC_APPS: [(&str, &str, &[&str]); 3] = [
     ("ghostty", "Ghostty.app", &["-e"]),
@@ -83,6 +86,25 @@ impl Split {
         .map(OsString::from);
         let shell = || shell_command(&arguments);
         let (program, mut command, wait): (OsString, Vec<OsString>, bool) = match &self.backend {
+            Backend::Rex(block) => {
+                if arguments.iter().any(|argument| argument.to_str().is_none()) {
+                    return Err("Rex requires UTF-8 paths".to_owned());
+                }
+                let mut command = words([
+                    "--autostart=false",
+                    "split",
+                    "--session",
+                    block,
+                    "--block",
+                    block,
+                    "--split=right",
+                    "--focus=false",
+                    "--shell=none",
+                    "--cwd",
+                ]);
+                command.extend([workspace.as_os_str().into(), "--".into()]);
+                (REX.into(), command, true)
+            }
             Backend::Tmux(pane) => {
                 let mut command = words(["split-window", "-d", "-h"]);
                 if let Some(pane) = pane {
@@ -152,6 +174,7 @@ impl Split {
 impl Backend {
     const fn destination(&self) -> &'static str {
         match self {
+            Self::Rex(_) => "a Rex pane on the right",
             Self::Tmux(_) => "a tmux pane on the right",
             Self::Zellij => "a Zellij pane on the right",
             Self::WezTerm(_) => "a WezTerm pane on the right",
@@ -172,8 +195,15 @@ fn detect() -> Result<Backend, String> {
     if (set("ZELLIJ").is_some() || set("ZELLIJ_SESSION_NAME").is_some()) && available("zellij") {
         return Ok(Backend::Zellij);
     }
+    if let Some(block) = crate::rex::current_block() {
+        return if available(REX) {
+            Ok(Backend::Rex(block))
+        } else {
+            Err(format!("Rex ({REX}) was not found on PATH"))
+        };
+    }
     if crate::extras::over_ssh() {
-        return Err("over SSH only a tmux or Zellij session can open a sibling pane".to_owned());
+        return Err("over SSH only Rex, tmux, or Zellij can open a sibling pane".to_owned());
     }
     if let Some(pane) = set("WEZTERM_PANE")
         && available("wezterm")
