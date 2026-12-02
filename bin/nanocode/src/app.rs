@@ -409,7 +409,6 @@ pub struct App {
     pub(crate) views: HashMap<nanocode::subagents::AgentId, crate::focus::SubagentView>,
     pub(crate) panes: crate::side::Panes,
     pub(crate) naming: Option<crate::naming::Naming>,
-    pub(crate) rex_tab_titles: Option<nanocode_sync::watch::Sender<String>>,
     pub(crate) rewinds: Vec<crate::rewind::Rewind>,
     pub(crate) boundary: Option<crate::rewind::Before>,
     pub(crate) slash: crate::slash::Slash,

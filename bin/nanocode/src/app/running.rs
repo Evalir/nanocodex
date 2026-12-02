@@ -68,7 +68,6 @@ pub(super) fn run(
             computer_use_notice: None,
             listeners: None,
             listener_writes: listeners::writer(tx.clone()),
-            rex_tab_titles: crate::naming::rex_tab_titles(tx.clone()),
             codex_callbacks: None,
             claude_callbacks: None,
             google_codes: None,
