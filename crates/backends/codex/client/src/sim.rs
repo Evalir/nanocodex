@@ -6,6 +6,7 @@ pub enum Mutation {
     None,
     UnservedSectionsKept,
     TurnRateLimitUnclassified,
+    AnthropicFirstPartyRetarget,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
