@@ -181,6 +181,7 @@ default_table='
 1 runtime_log_pinned_lost_snapshot_answer pass --scenario runtime --store log --seed 48
 4 runtime_log_board pass --scenario runtime --store log --subagents-board
 1 runtime_board_pinned_claim_terminal pass --scenario runtime --subagents-board --seed 1795172135120000028
+1 runtime_log_board_pinned_wake_crash pass --scenario runtime --store log --subagents-board --seed 112
 1 runtime_sql_remote_pinned_close_message pass --scenario runtime --store sql --children remote --seed 559288643416904524
 1 runtime_sql_remote_pinned_close_cancel pass --scenario runtime --store sql --children remote --seed 557886671430719270
 1 runtime_sql_remote_pinned_close_start pass --scenario runtime --store sql --children remote --seed 7300000000000016081
@@ -598,7 +599,7 @@ default_table='
 1 canary_nested_meta_written_on_failure canary:8 --scenario nested_meta --mutation written_on_failure
 1 canary_nested_meta_catalog_keeps_escalation canary:8 --scenario nested_meta --mutation catalog_keeps_escalation
 1 canary_nested_meta_call_keeps_escalation canary:8 --scenario nested_meta --mutation call_keeps_escalation
-1 canary_nested_meta_unserved_sections_kept canary:8 --scenario nested_meta --mutation unserved_sections_kept
+1 canary_nested_meta_upstream_prompt_mutated canary:8 --scenario nested_meta --mutation upstream_prompt_mutated
 4 gc_unwind pass --scenario gc_unwind
 1 gc_unwind_twice pass --scenario gc_unwind --twice
 1 canary_gc_unwind_keeps_leftover_bits canary:8 --scenario gc_unwind --mutation keeps_leftover_bits
@@ -785,7 +786,6 @@ default_table='
 1 canary_write_set_sql_compaction_rows_kept canary:16 --scenario write_set --subject sql --mutation sql_compaction_rows_kept
 1 write_set_sqlite pass --scenario write_set --subject sqlite
 1 canary_write_set_sqlite_duplicate_committed canary:16 --scenario write_set --subject sqlite --mutation sqlite_duplicate_committed
-1 canary_write_set_sqlite_fence_unchecked canary:16 --scenario write_set --subject sqlite --mutation sqlite_fence_unchecked
 1 canary_write_set_sqlite_uncertain_retried canary:16 --scenario write_set --subject sqlite --mutation sqlite_uncertain_retried
 1 canary_write_set_sqlite_live_error_masked canary:16 --scenario write_set --subject sqlite --mutation gates_live_error_masked
 1 canary_write_set_sqlite_claim_unchecked canary:16 --scenario write_set --subject sqlite --mutation gates_claim_unchecked
@@ -954,6 +954,7 @@ default_table='
 1 canary_cross_provider_parity_claude_openai_first_party_retarget canary:8 --scenario cross_provider_parity --mutation claude_openai_first_party_retarget
 1 canary_cross_provider_parity_codex_anthropic_cache_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_cache_drift
 1 canary_cross_provider_parity_codex_anthropic_freeform_drift canary:8 --scenario cross_provider_parity --mutation codex_anthropic_freeform_drift
+1 canary_cross_provider_parity_codex_anthropic_first_party_retarget canary:8 --scenario cross_provider_parity --mutation codex_anthropic_first_party_retarget
 1 wire_parity_twice pass --scenario wire_parity --twice
 1 canary_wire_parity_mutate_prefix_byte canary:8 --scenario wire_parity --mutation mutate_prefix_byte
 1 canary_wire_parity_reorder_tools canary:8 --scenario wire_parity --mutation reorder_tools

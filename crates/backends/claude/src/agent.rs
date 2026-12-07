@@ -929,7 +929,6 @@ pub enum RefusalFallbackScope {
 }
 
 const STANDARD_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
-const DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS: u64 = 190_000;
 
 fn request_images(model: &str, context_window_tokens: u64) -> ImageWindow {
     if model.starts_with("@cf/") {
@@ -959,6 +958,12 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
         | "claude-opus-4-8" | "claude-opus-4-7" => 1_000_000,
         _ => STANDARD_CONTEXT_WINDOW_TOKENS,
     }
+}
+
+pub fn default_auto_compact_token_limit(model: &str) -> u64 {
+    let window = default_context_window_tokens(model);
+    let output_reserve = u64::from(model_max_tokens(model).unwrap_or(0));
+    compute_compaction_threshold_for_model(model, window, None, None, output_reserve)
 }
 
 type WorkspaceResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -3341,9 +3346,7 @@ impl Conversation {
                         |block| matches!(block, ContentBlock::Text { text, .. } if text == notice),
                     )
             }) {
-                messages
-                    .vec_mut()
-                    .insert(0, Message::text(Role::User, notice).into());
+                messages.push(Message::text(Role::User, notice).into());
             }
         }
         messages
@@ -4509,6 +4512,14 @@ async fn start_turn(
     cancellation: Arc<Cancellation>,
 ) -> AdmittedTurn {
     let state = state.clone();
+    if let Some(begun) = &request.begun
+        && let Err(error) = begun().await
+    {
+        return AdmittedTurn {
+            request_id: request.request_id,
+            result: TurnSettled::Ready(Err(error)),
+        };
+    }
 
     let turn_id = request
         .events
@@ -7106,13 +7117,7 @@ impl State {
                     && definition.input_schema.is_object()
                     && names.insert(definition.name.clone())
             })
-            .map(|(mut definition, handler)| {
-                crate::instructions::upstream_tool(
-                    &self.model,
-                    self.codesign,
-                    self.headless,
-                    &mut definition,
-                );
+            .map(|(definition, handler)| {
                 let mut handler = handler;
                 for hooks in self.tool_hooks.iter().rev() {
                     handler = hooked_handler(definition.name.clone(), handler, hooks.clone());
@@ -8273,8 +8278,9 @@ impl State {
             } else if let Some(limit) = budget {
                 let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
                 if !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
-                    && let Some(section) =
-                        self.wire_cache.harvest_wire_body_within(unverified, Some(limit))
+                    && let Some(section) = self
+                        .wire_cache
+                        .harvest_wire_body_within(unverified, Some(limit))
                 {
                     facts.keep_wire_body(section);
                 }
@@ -8507,6 +8513,11 @@ pub struct ClaudeParityProbe {
     pub code_mode_docs_read_image: bool,
     pub folded_effort_restored: bool,
     pub headless_idle_keepalive_stopped: bool,
+    pub upstream_prompts_preserved: bool,
+    pub code_mode_bash_verbatim: bool,
+    pub single_turn_compact_retains_tail: bool,
+    pub recovery_notice_appends_tail: bool,
+    pub total_tokens_2_1_337_parity: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8789,6 +8800,88 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     interactive_state.requested.set(Some(now));
     let headless_idle_keepalive_stopped = headless_state.refresh_due(&keep_req).is_none()
         && interactive_state.refresh_due(&keep_req).is_some();
+    let upstream_blocks = crate::upstream::system_blocks();
+    let system_preserved = [false, true].into_iter().all(|code_only| {
+        [false, true].into_iter().all(|codesign| {
+            [false, true].into_iter().all(|headless| {
+                [
+                    "claude-opus-5-5",
+                    "claude-fable-5-2",
+                    "claude-sonnet-5-5",
+                    "claude-haiku-5-5",
+                ]
+                .into_iter()
+                .all(|model| {
+                    let rendered = crate::instructions::default_system_blocks(
+                        code_only, model, codesign, false, headless,
+                    );
+                    rendered.len() >= upstream_blocks.len()
+                        && rendered[..upstream_blocks.len()] == upstream_blocks[..]
+                })
+            })
+        })
+    });
+    let bash_preserved = crate::upstream::tool_definition("Bash").is_some();
+    let upstream_prompts_preserved = system_preserved && bash_preserved;
+    let code_mode_bash_verbatim = crate::defaults::hand_tools(std::env::temp_dir())
+        .ok()
+        .and_then(|tools| {
+            tools.registered_tools().find_map(|tool| {
+                let def = tool.definition();
+                (def.name() == "Bash").then(|| def.description().to_owned())
+            })
+        })
+        .is_some_and(|desc| {
+            desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
+        })
+        && crate::instructions::CODE_MODE.contains("7200000")
+        && crate::instructions::CODE_MODE.contains("run_in_background");
+    let tool_res = |id: &str, text: &str| -> HistoryMessage {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_owned(),
+                content: ToolResultContent::Text(text.to_owned()),
+                is_error: None,
+                extra: std::collections::BTreeMap::new(),
+            }],
+            output_config: None,
+        }
+        .into()
+    };
+    let single_turn_mid = vec![
+        Message::text(Role::User, "u0").into(),
+        Message::text(Role::Assistant, "a1").into(),
+        tool_res("t1", "r1"),
+        Message::text(Role::Assistant, "a3").into(),
+        tool_res("t2", "r2"),
+        Message::text(Role::Assistant, "a5").into(),
+        tool_res("t3", "r3"),
+    ];
+    let single_turn_compact_retains_tail = turn::auto_compact_retain_start(&single_turn_mid)
+        == Some(5)
+        && turn::auto_compact_retain_start(&single_turn_mid[..5]).is_none();
+    let mut conv = Conversation::default();
+    conv.messages.push(Message::text(Role::User, "u0").into());
+    conv.messages
+        .push(Message::text(Role::Assistant, "a1").into());
+    conv.recovery_notices
+        .push("Harness recovery notice: test".to_owned());
+    let packed = conv.packed_into(history::History::default());
+    let recovery_notice_appends_tail = packed.len() == 3
+        && packed[0].role() == Role::User
+        && packed[1].role() == Role::Assistant
+        && packed[2].view().content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { text, .. } if text == "Harness recovery notice: test"
+            )
+        });
+    let total_tokens_2_1_337_parity =
+        crate::environment::total_tokens_reminder("claude-haiku-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-opus-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-sonnet-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-fable-5-2", true);
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8815,6 +8908,11 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         code_mode_docs_read_image,
         folded_effort_restored,
         headless_idle_keepalive_stopped,
+        upstream_prompts_preserved,
+        code_mode_bash_verbatim,
+        single_turn_compact_retains_tail,
+        recovery_notice_appends_tail,
+        total_tokens_2_1_337_parity,
     })
 }
 
@@ -8895,28 +8993,23 @@ mod durable_prompt_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn compaction_threshold_caps_default_1m_window_and_respects_overrides() {
-        // Default 1M models cap at 190k - 33k = 157k (safely under Anthropic's 200k 2x cliff)
+    fn compaction_threshold_matches_upstream_window_and_respects_overrides() {
         assert_eq!(
             compute_compaction_threshold(1_000_000, None, None, 128_000),
-            157_000
+            1_000_000 - (128_000 + 13_000)
         );
-        // Explicit auto_compact_window_tokens still overrides the 190k cap
         assert_eq!(
             compute_compaction_threshold(1_000_000, None, Some(500_000), 128_000),
             500_000 - (128_000 + 13_000)
         );
-        // Explicit auto_compact_token_limit still overrides
         assert_eq!(
             compute_compaction_threshold(1_000_000, Some(400_000), None, 128_000),
             400_000
         );
-        // Standard 200k models preserve 200k - 33k = 167k
         assert_eq!(
             compute_compaction_threshold(STANDARD_CONTEXT_WINDOW_TOKENS, None, None, 64_000),
             STANDARD_CONTEXT_WINDOW_TOKENS - DEFAULT_COMPACTION_RESERVED_TOKENS
         );
-        // OpenAI 500k GPT-6.2 models must NOT be capped at Anthropic 190k cliff (157k).
         assert_eq!(
             compute_compaction_threshold_for_model("gpt-6.2-sol", 500_000, None, None, 128_000),
             500_000 - (128_000 + 13_000)
@@ -8925,10 +9018,15 @@ mod durable_prompt_tests {
             compute_compaction_threshold_for_model("gpt-6.2-astra", 500_000, None, None, 128_000),
             500_000 - (128_000 + 13_000)
         );
-        // Anthropic 1M models stay safely capped under Anthropic 200k 2x pricing cliff.
         assert_eq!(
-            compute_compaction_threshold_for_model("claude-opus-5-5", 1_000_000, None, None, 128_000),
-            157_000
+            compute_compaction_threshold_for_model(
+                "claude-opus-5-5",
+                1_000_000,
+                None,
+                None,
+                128_000
+            ),
+            1_000_000 - (128_000 + 13_000)
         );
     }
 
@@ -8940,99 +9038,101 @@ mod durable_prompt_tests {
             .build()
             .expect("runtime");
         runtime.block_on(async {
-        let client = crate::ClaudeClient::new(
-            nanocode_http::Client::new(),
-            "https://api.anthropic.com/v1/messages",
-            "test-key",
-        );
-        let levels = [
-            (Thinking::Medium, crate::Effort::Medium, "medium"),
-            (Thinking::High, crate::Effort::High, "high"),
-            (Thinking::Xhigh, crate::Effort::Xhigh, "xhigh"),
-        ];
-        let user = vec![crate::Message::text(crate::Role::User, "solve the task")];
+            let client = crate::ClaudeClient::new(
+                nanocode_http::Client::new(),
+                "https://api.anthropic.com/v1/messages",
+                "test-key",
+            );
+            let levels = [
+                (Thinking::Medium, crate::Effort::Medium, "medium"),
+                (Thinking::High, crate::Effort::High, "high"),
+                (Thinking::Xhigh, crate::Effort::Xhigh, "xhigh"),
+            ];
+            let user = vec![crate::Message::text(crate::Role::User, "solve the task")];
 
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
-            for (thinking, expected_effort, expected_str) in levels {
-                let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
-                    .headless(true)
-                    .thinking(thinking)
-                    .expect("thinking supported for Claude model");
-                let (state, _, _) = assemble::build_inner(builder).expect("state builds");
-                assert_eq!(state.run_labels().1, expected_str);
-                let req = state.request_template(None, EffortPin::Unpinned);
-                assert_eq!(
-                    req.output_config.as_ref().and_then(|c| c.effort),
-                    Some(expected_effort)
-                );
-                assert_eq!(
-                    req.thinking.as_ref().and_then(|t| t["type"].as_str()),
-                    Some("adaptive")
-                );
-                assert_eq!(
-                    req.thinking.as_ref().and_then(|t| t["display"].as_str()),
-                    Some("omitted")
-                );
-                for subscription in [false, true] {
-                    let profile = crate::FrozenWireProfile::for_sim(subscription, "sess".into());
+            for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+                for (thinking, expected_effort, expected_str) in levels {
+                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
+                        .headless(true)
+                        .thinking(thinking)
+                        .expect("thinking supported for Claude model");
+                    let (state, _, _) = assemble::build_inner(builder).expect("state builds");
+                    assert_eq!(state.run_labels().1, expected_str);
+                    let req = state.request_template(None, EffortPin::Unpinned);
+                    assert_eq!(
+                        req.output_config.as_ref().and_then(|c| c.effort),
+                        Some(expected_effort)
+                    );
+                    assert_eq!(
+                        req.thinking.as_ref().and_then(|t| t["type"].as_str()),
+                        Some("adaptive")
+                    );
+                    assert_eq!(
+                        req.thinking.as_ref().and_then(|t| t["display"].as_str()),
+                        Some("omitted")
+                    );
+                    for subscription in [false, true] {
+                        let profile =
+                            crate::FrozenWireProfile::for_sim(subscription, "sess".into());
+                        let prepared = profile
+                            .view()
+                            .prepare_cached_wire_stamped(&req, &user, true, None, None)
+                            .expect("wire prepares");
+                        let body: Value =
+                            serde_json::from_str(prepared.sent_body()).expect("valid json");
+                        assert_eq!(body["output_config"]["effort"], expected_str);
+                        assert_eq!(body["thinking"]["type"], "adaptive");
+                        assert_eq!(body["thinking"]["display"], "omitted");
+                        let sub_id =
+                            nanocode_backend_claude_client::SubscriptionIdentity::default();
+                        let headers = nanocode_backend_claude_client::messages_headers(
+                            nanocode_http::types::header::HeaderMap::new(),
+                            &prepared,
+                            subscription.then_some(&sub_id),
+                            "sess",
+                            false,
+                        )
+                        .expect("headers build");
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        assert!(beta.contains("effort-2025-11-24"));
+                    }
+                }
+            }
+
+            for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+                for (thinking, expected_effort, expected_str) in levels {
+                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
+                        .headless(true)
+                        .thinking(thinking)
+                        .expect("thinking supported for GPT-6.2 model on Claude backend");
+                    let (state, _, _) = assemble::build_inner(builder).expect("state builds");
+                    assert_eq!(state.run_labels().1, expected_str);
+                    let req = state.request_template(None, EffortPin::Unpinned);
+                    assert_eq!(
+                        req.output_config.as_ref().and_then(|c| c.effort),
+                        Some(expected_effort)
+                    );
+                    let profile = crate::FrozenWireProfile::for_sim(false, "sess".into());
                     let prepared = profile
                         .view()
                         .prepare_cached_wire_stamped(&req, &user, true, None, None)
                         .expect("wire prepares");
-                    let body: Value =
-                        serde_json::from_str(prepared.sent_body()).expect("valid json");
-                    assert_eq!(body["output_config"]["effort"], expected_str);
-                    assert_eq!(body["thinking"]["type"], "adaptive");
-                    assert_eq!(body["thinking"]["display"], "omitted");
-                    let sub_id = nanocode_backend_claude_client::SubscriptionIdentity::default();
-                    let headers = nanocode_backend_claude_client::messages_headers(
-                        nanocode_http::types::header::HeaderMap::new(),
-                        &prepared,
-                        subscription.then_some(&sub_id),
-                        "sess",
-                        false,
-                    )
-                    .expect("headers build");
-                    let beta = headers
-                        .get("anthropic-beta")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default();
-                    assert!(beta.contains("effort-2025-11-24"));
+                    let translated =
+                        nanocode_backend_claude_client::openai_responses::build_request_body(
+                            prepared.sent_body().as_bytes(),
+                            "sess",
+                            true,
+                        )
+                        .expect("openai body builds");
+                    let body: Value = serde_json::from_slice(&translated).expect("valid json");
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["reasoning"]["effort"], expected_str);
+                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
                 }
             }
-        }
-
-        for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
-            for (thinking, expected_effort, expected_str) in levels {
-                let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
-                    .headless(true)
-                    .thinking(thinking)
-                    .expect("thinking supported for GPT-6.2 model on Claude backend");
-                let (state, _, _) = assemble::build_inner(builder).expect("state builds");
-                assert_eq!(state.run_labels().1, expected_str);
-                let req = state.request_template(None, EffortPin::Unpinned);
-                assert_eq!(
-                    req.output_config.as_ref().and_then(|c| c.effort),
-                    Some(expected_effort)
-                );
-                let profile = crate::FrozenWireProfile::for_sim(false, "sess".into());
-                let prepared = profile
-                    .view()
-                    .prepare_cached_wire_stamped(&req, &user, true, None, None)
-                    .expect("wire prepares");
-                let translated =
-                    nanocode_backend_claude_client::openai_responses::build_request_body(
-                        prepared.sent_body().as_bytes(),
-                        "sess",
-                        true,
-                    )
-                    .expect("openai body builds");
-                let body: Value = serde_json::from_slice(&translated).expect("valid json");
-                assert_eq!(body["model"], model);
-                assert_eq!(body["reasoning"]["effort"], expected_str);
-                assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
-            }
-        }
         });
     }
 }
@@ -9063,14 +9163,9 @@ pub(crate) fn compute_compaction_threshold_for_model(
     if let Some(limit) = auto_compact_token_limit {
         return limit.min(context_window_tokens);
     }
-    let is_openai = crate::openai_responses::is_openai_model(model);
-    let default_window = if !is_openai && context_window_tokens > STANDARD_CONTEXT_WINDOW_TOKENS {
-        DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS
-    } else {
-        context_window_tokens
-    };
+    let _ = model;
     let window = auto_compact_window_tokens
-        .unwrap_or(default_window)
+        .unwrap_or(context_window_tokens)
         .min(context_window_tokens);
     let reserve = if window > STANDARD_CONTEXT_WINDOW_TOKENS {
         DEFAULT_COMPACTION_RESERVED_TOKENS.max(output_reserve.saturating_add(13_000))

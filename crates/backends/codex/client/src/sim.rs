@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[repr(u8)]
 pub enum Mutation {
     None,
-    UnservedSectionsKept,
+    UpstreamPromptMutated,
     TurnRateLimitUnclassified,
+    AnthropicFirstPartyRetarget,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

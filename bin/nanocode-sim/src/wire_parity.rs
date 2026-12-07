@@ -11,16 +11,21 @@ use nanocode::claude::{
     WireCache, messages_headers, sim as claude_sim,
 };
 use nanocode_backend_codex::{
-    builtin_tools::check_patch_parity_for_sim,
+    builtin_tools::{check_full_exec_description_for_sim, check_patch_parity_for_sim},
     client::{
         __private::{
-            ManagedSessionState as ConversationState, decode_incomplete_end_turn_for_sim,
-            final_message_for_sim, shared_request_prefix,
+            ManagedSessionState as ConversationState, compaction,
+            decode_incomplete_end_turn_for_sim, final_message_for_sim, shared_request_prefix,
         },
         ContentItem, MessagePhase, MessageRole, Model, ModelConfig, ResponseItem, ResponsesError,
         ToolDefinition as CodexToolDef, auto_compact_token_limit,
-        responses::{Continuation, RequestProfile, ResponsesInput, render_json_for_sim},
-        transport::{host::HostConnectRequest, translate_for_sim},
+        responses::{
+            Continuation, RequestProfile, ResponsesInput, render_json_for_sim,
+            render_local_compaction_json_for_sim,
+        },
+        transport::{
+            anthropic, host::HostConnectRequest, socket_headers_for_sim, translate_for_sim,
+        },
     },
     developer_context_for_sim, sim as codex_sim,
 };
@@ -81,6 +86,14 @@ pub enum WireParityMutation {
     DropImagesOnFrameCut,
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
+    SpliceBashDescription,
+    DropSingleTurnCompactionTail,
+    PrependRecoveryNotice,
+    StripSystemBeforeToolsMarker,
+    CodexToolsMutatedInPlace,
+    CodexAnthropicWindowDrift,
+    CodexAnthropicCompactionCacheBust,
+    CodexWsNonLiteHeaderLeak,
 }
 
 impl WireParityMutation {
@@ -130,6 +143,14 @@ impl WireParityMutation {
         Self::DropImagesOnFrameCut,
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
+        Self::SpliceBashDescription,
+        Self::DropSingleTurnCompactionTail,
+        Self::PrependRecoveryNotice,
+        Self::StripSystemBeforeToolsMarker,
+        Self::CodexToolsMutatedInPlace,
+        Self::CodexAnthropicWindowDrift,
+        Self::CodexAnthropicCompactionCacheBust,
+        Self::CodexWsNonLiteHeaderLeak,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -180,6 +201,16 @@ impl WireParityMutation {
             "drop_images_on_frame_cut" => Some(Self::DropImagesOnFrameCut),
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
+            "splice_bash_description" => Some(Self::SpliceBashDescription),
+            "drop_single_turn_compaction_tail" => Some(Self::DropSingleTurnCompactionTail),
+            "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
+            "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
+            "codex_tools_mutated_in_place" => Some(Self::CodexToolsMutatedInPlace),
+            "codex_anthropic_window_drift" => Some(Self::CodexAnthropicWindowDrift),
+            "codex_anthropic_compaction_cache_bust" => {
+                Some(Self::CodexAnthropicCompactionCacheBust)
+            }
+            "codex_ws_non_lite_header_leak" => Some(Self::CodexWsNonLiteHeaderLeak),
             _ => None,
         }
     }
@@ -232,6 +263,14 @@ impl WireParityMutation {
             Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
+            Self::SpliceBashDescription => "splice_bash_description",
+            Self::DropSingleTurnCompactionTail => "drop_single_turn_compaction_tail",
+            Self::PrependRecoveryNotice => "prepend_recovery_notice",
+            Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
+            Self::CodexToolsMutatedInPlace => "codex_tools_mutated_in_place",
+            Self::CodexAnthropicWindowDrift => "codex_anthropic_window_drift",
+            Self::CodexAnthropicCompactionCacheBust => "codex_anthropic_compaction_cache_bust",
+            Self::CodexWsNonLiteHeaderLeak => "codex_ws_non_lite_header_leak",
         }
     }
 
@@ -648,8 +687,9 @@ fn check_codex(
     let (key_plain, prefix_plain) =
         codex_sim::prefix_key_for_sim(Model::Sol62, tools.clone(), &sys_prompt, false, false)
             .map_err(|error| format!("codex prefix_key plain failed: {error}"))?;
+    let appended_prompt = format!("{sys_prompt}\n<headless_task>run</headless_task>");
     let (mut key_headless, prefix_headless) =
-        codex_sim::prefix_key_for_sim(Model::Sol62, tools.clone(), &sys_prompt, false, true)
+        codex_sim::prefix_key_for_sim(Model::Sol62, tools.clone(), &appended_prompt, false, true)
             .map_err(|error| format!("codex prefix_key headless failed: {error}"))?;
     if mutation == WireParityMutation::CollidePrefixKey {
         key_headless = key_plain.clone();
@@ -1337,6 +1377,12 @@ fn check_extended_parity(
                 .to_owned(),
         );
     }
+    if !probe.upstream_prompts_preserved {
+        return Err(
+            "Claude upstream system prompt blocks or Bash tool description were modified in place"
+                .to_owned(),
+        );
+    }
     let mut head_keepalive = head_plain.clone();
     head_keepalive.max_tokens = 0;
     let wire_keepalive = profile_api
@@ -1539,7 +1585,81 @@ fn check_extended_parity(
         ));
     }
 
-    stats.prefix_checks += 4;
+    if mutation == WireParityMutation::SpliceBashDescription || !probe.code_mode_bash_verbatim {
+        return Err(format!(
+            "Claude Bash tool description must remain verbatim upstream in code mode: {probe:?}"
+        ));
+    }
+    if mutation == WireParityMutation::DropSingleTurnCompactionTail
+        || !probe.single_turn_compact_retains_tail
+    {
+        return Err(format!(
+            "Claude single-turn auto-compaction must retain recent completed assistant/tool tail: {probe:?}"
+        ));
+    }
+    if mutation == WireParityMutation::PrependRecoveryNotice || !probe.recovery_notice_appends_tail
+    {
+        return Err(format!(
+            "Claude recovery_notices must append at tail to preserve prefix cache: {probe:?}"
+        ));
+    }
+    if !probe.total_tokens_2_1_337_parity {
+        return Err(format!(
+            "Claude total_tokens_reminder drifted from 2.1.337 model list: {probe:?}"
+        ));
+    }
+    let mut req_floor = req_release.clone();
+    req_floor.cache_control = Some(CacheControl::ephemeral());
+    req_floor.system = Some(Arc::new(json!([
+        { "type": "text", "text": "identity", "cache_control": { "type": "ephemeral" } },
+        { "type": "text", "text": "core", "cache_control": { "type": "ephemeral" } }
+    ])));
+    req_floor.tools = vec![ClaudeToolSpec::Client(ClaudeToolDef {
+        name: "Bash".to_owned(),
+        description: "run".into(),
+        input_schema: json!({ "type": "object" }).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: Some(CacheControl::ephemeral()),
+    })];
+    let mut floor_messages = vec![
+        Message::text(Role::User, format!("floor seed {seed}")),
+        Message::text(Role::Assistant, "ok"),
+    ];
+    if mutation == WireParityMutation::StripSystemBeforeToolsMarker {
+        req_floor.release_system_marker_for(false);
+    } else {
+        req_floor
+            .cache_floors_editing(
+                MessageLayout::plain_eligible(),
+                &mut floor_messages,
+                [Some(1), None],
+                false,
+                |msg, f| f(msg),
+            )
+            .map_err(|e| format!("cache_floors_editing tools-first: {e}"))?;
+    }
+    let system_marks = req_floor
+        .system
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|b| b.get("cache_control").is_some())
+                .count()
+        })
+        .unwrap_or(0);
+    let tools_marked = req_floor.tools.iter().any(|t| match t {
+        ClaudeToolSpec::Client(tool) => tool.cache_control.is_some(),
+        ClaudeToolSpec::Server(tool) => tool.options.contains_key("cache_control"),
+    });
+    if system_marks != 2 || tools_marked {
+        return Err(format!(
+            "cache_floors_editing must release tools[last] before stripping upstream system cache_control (system_marks={system_marks}, tools_marked={tools_marked})"
+        ));
+    }
+
+    stats.prefix_checks += 8;
     *digest = fnv(
         *digest,
         &(ts_count as u64 + notify_count as u64 + expected_timeout_ms).to_le_bytes(),
@@ -1566,6 +1686,49 @@ fn check_codex_harness_parity(
     }
     if auto_compact_token_limit(Model::Sol62.as_str(), sol_window) != Some(450_000) {
         return Err("Sol62 auto_compact_token_limit expected 450_000".to_owned());
+    }
+    let custom_opus55: Model = "claude-opus-5-5"
+        .parse()
+        .map_err(|e| format!("parse custom claude-opus-5-5: {e}"))?;
+    let custom_opus46: Model = "claude-opus-4-6"
+        .parse()
+        .map_err(|e| format!("parse custom claude-opus-4-6: {e}"))?;
+    if custom_opus55.default_context_window_tokens() != 1_000_000
+        || custom_opus46.default_context_window_tokens() != 200_000
+    {
+        return Err(format!(
+            "Model::Custom Claude windows drifted: opus-5-5={}, opus-4-6={}",
+            custom_opus55.default_context_window_tokens(),
+            custom_opus46.default_context_window_tokens(),
+        ));
+    }
+    if nanocode::claude::default_auto_compact_token_limit("claude-opus-5-5") != 859_000
+        || nanocode::claude::default_auto_compact_token_limit("claude-opus-4-6") != 167_000
+    {
+        return Err("claude::default_auto_compact_token_limit drifted".to_owned());
+    }
+    if !nanocode::antigravity::Route::GeminiApi
+        .user_agent()
+        .starts_with("antigravity/cli/1.5.13")
+        || nanocode::antigravity::Profile::for_model("gemini-4-neon").context_window != 1_048_576
+    {
+        return Err("antigravity route UA or profile context_window drifted".to_owned());
+    }
+    for model in [
+        nanocode::ClaudeModel::Opus55,
+        nanocode::ClaudeModel::Sonnet55,
+        nanocode::ClaudeModel::Fable52,
+        nanocode::ClaudeModel::Haiku55,
+    ] {
+        if nanocode::ModelSelection::Claude(model).default_thinking() != nanocode::Thinking::Medium
+        {
+            return Err(format!("expected Medium default thinking for {model:?}"));
+        }
+    }
+    if nanocode::ModelSelection::Claude(nanocode::ClaudeModel::Fable55).default_thinking()
+        != nanocode::Thinking::High
+    {
+        return Err("expected High default thinking for Fable55".to_owned());
     }
     let astra_cfg = ModelConfig::for_sim(Model::Astra62);
     if astra_cfg.context_window_tokens != 500_000 {
@@ -1627,16 +1790,17 @@ fn check_codex_harness_parity(
             ));
         }
     }
+    let mut upstream_cfg = ModelConfig::for_sim(Model::Astra62);
+    upstream_cfg.codesign = false;
+    let upstream_base = upstream_cfg.base_system_prompt();
     let mut headless_cfg = ModelConfig::for_sim(Model::Astra62);
     headless_cfg.headless = true;
     headless_cfg.codesign = true;
     let headless_prompt = headless_cfg.system_prompt();
-    if headless_prompt.contains("# Frontend Design Guidance")
-        || headless_prompt.contains("### Formatting rules")
-        || headless_prompt.contains("### Visualizations")
-    {
+    if !headless_prompt.starts_with(upstream_base.as_ref()) {
         return Err(
-            "headless_tuning failed to strip UI/formatting/visualization sections".to_owned(),
+            "headless_tuning mutated upstream Codex prompt in place instead of appending"
+                .to_owned(),
         );
     }
     if !headless_prompt.contains("isolated working directory")
@@ -1899,7 +2063,244 @@ fn check_codex_harness_parity(
         );
     }
 
-    stats.prefix_checks += 7;
+    let parity_tools: Vec<CodexToolDef> = serde_json::from_value(json!([
+        {
+            "type": "custom",
+            "name": "exec",
+            "description": "Runs raw JavaScript -- no Node, no file system, no network access, no console.\n- `yield_control()`: yields.\n### `update_plan`\nplan",
+            "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.*/" }
+        },
+        {
+            "type": "function",
+            "name": "wait",
+            "description": "Waits.\n- `cell_id` identifies the cell.\n- `terminate: true` stops it.",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {"cell_id": {"type": "string"}}}
+        },
+        {
+            "type": "function",
+            "name": "exec_command",
+            "description": "Run shell",
+            "strict": false,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string"},
+                    "justification": {"type": "string"},
+                    "sandbox_permissions": {"type": "string"},
+                    "max_output_tokens": {"type": "integer"}
+                }
+            }
+        },
+        {
+            "type": "function",
+            "name": "apply_patch",
+            "description": "Patch",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {"input": {"type": "string"}}}
+        },
+        {
+            "type": "function",
+            "name": "update_plan",
+            "description": "Plan",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {"plan": {"type": "array"}}}
+        },
+        {
+            "type": "function",
+            "name": "view_image",
+            "description": "View image",
+            "strict": false,
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "detail": {"type": "string"}}}
+        }
+    ]))
+    .expect("parity tools");
+    let (_, sol_plain) =
+        codex_sim::prefix_key_for_sim(Model::Sol62, parity_tools.clone(), "sys", false, false)
+            .map_err(|error| format!("sol plain prefix failed: {error}"))?;
+    let (_, mut sol_headless) =
+        codex_sim::prefix_key_for_sim(Model::Sol62, parity_tools.clone(), "sys", false, true)
+            .map_err(|error| format!("sol headless prefix failed: {error}"))?;
+    let claude_model: Model = "claude-opus-5-5".parse().expect("claude model");
+    let (_, claude_prefix) =
+        codex_sim::prefix_key_for_sim(claude_model, parity_tools.clone(), "sys", true, true)
+            .map_err(|error| format!("claude custom prefix failed: {error}"))?;
+    if mutation == WireParityMutation::CodexToolsMutatedInPlace {
+        sol_headless.truncate(1);
+    }
+    let plain_json = serde_json::to_value(&sol_plain).expect("plain prefix json");
+    let headless_json = serde_json::to_value(&sol_headless).expect("headless prefix json");
+    let claude_json = serde_json::to_value(&claude_prefix).expect("claude prefix json");
+    let expected_tools = serde_json::to_value(&parity_tools).expect("expected tools json");
+    if plain_json != headless_json
+        || plain_json[0]["tools"] != expected_tools
+        || claude_json[0]["tools"] != expected_tools
+    {
+        return Err(
+            "codex prefix mutated upstream tools in place across headless or custom model"
+                .to_owned(),
+        );
+    }
+    check_full_exec_description_for_sim(true)?;
+
+    for (model_name, expected_window, expected_max_tokens) in [
+        ("claude-opus-5-5", 1_000_000_u64, 128_000_u64),
+        ("claude-opus-4-8", 1_000_000_u64, 128_000_u64),
+        ("claude-opus-4-7", 1_000_000_u64, 128_000_u64),
+        ("claude-opus-4-6", 200_000_u64, 128_000_u64),
+        ("claude-sonnet-4-6", 200_000_u64, 128_000_u64),
+        ("claude-haiku-4-5", 200_000_u64, 64_000_u64),
+    ] {
+        let parsed: Model = model_name.parse().expect("valid claude model");
+        let actual_window = if mutation == WireParityMutation::CodexAnthropicWindowDrift {
+            272_000
+        } else {
+            ModelConfig::for_sim(parsed).context_window_tokens
+        };
+        if actual_window != expected_window {
+            return Err(format!(
+                "codex ModelConfig window drift for {model_name}: got {actual_window}, expected {expected_window}"
+            ));
+        }
+        let sample = json!({
+            "model": model_name,
+            "instructions": "sys",
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let (body, _, _) = anthropic::translate_request(&sample, false)
+            .map_err(|error| format!("anthropic translate failed for {model_name}: {error}"))?;
+        let parsed_body: Value = serde_json::from_str(&body).expect("anthropic body json");
+        if parsed_body["max_tokens"].as_u64() != Some(expected_max_tokens) {
+            return Err(format!(
+                "codex anthropic max_tokens drift for {model_name}: got {:?}, expected {expected_max_tokens}",
+                parsed_body["max_tokens"]
+            ));
+        }
+    }
+
+    let anth_normal_req = json!({
+        "model": "claude-opus-5-5",
+        "instructions": "sys",
+        "reasoning": { "effort": "max" },
+        "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": {"type": "object"} }],
+        "input": [{ "type": "message", "role": "user", "content": "hi" }]
+    })
+    .to_string();
+    let anth_local_req = json!({
+        "model": "claude-opus-5-5",
+        "instructions": "sys",
+        "reasoning": { "effort": "max" },
+        "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": {"type": "object"} }],
+        "input": [
+            { "type": "message", "role": "user", "content": "hi" },
+            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": compaction::SUMMARIZATION_PROMPT }] }
+        ]
+    })
+    .to_string();
+    let anth_trigger_req = json!({
+        "model": "claude-opus-5-5",
+        "instructions": "sys",
+        "reasoning": { "effort": "max" },
+        "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": {"type": "object"} }],
+        "input": [
+            { "type": "message", "role": "user", "content": "hi" },
+            { "type": "compaction_trigger" }
+        ]
+    })
+    .to_string();
+    let (n_body, _, _) = anthropic::translate_request(&anth_normal_req, false)
+        .map_err(|error| format!("anthropic normal failed: {error}"))?;
+    let (l_body, _, _) = anthropic::translate_request(&anth_local_req, false)
+        .map_err(|error| format!("anthropic local compact failed: {error}"))?;
+    let (t_body, _, _) = anthropic::translate_request(&anth_trigger_req, false)
+        .map_err(|error| format!("anthropic trigger compact failed: {error}"))?;
+    let n_json: Value = serde_json::from_str(&n_body).expect("normal json");
+    let mut l_json: Value = serde_json::from_str(&l_body).expect("local compact json");
+    let t_json: Value = serde_json::from_str(&t_body).expect("trigger compact json");
+    if mutation == WireParityMutation::CodexAnthropicCompactionCacheBust {
+        l_json.as_object_mut().expect("object").remove("tools");
+    }
+    if l_json["system"] != n_json["system"]
+        || l_json["tools"] != n_json["tools"]
+        || l_json["thinking"] != n_json["thinking"]
+        || l_json["tool_choice"] != json!({ "type": "none" })
+        || t_json["system"] != n_json["system"]
+        || t_json["tools"] != n_json["tools"]
+        || t_json["thinking"] != n_json["thinking"]
+        || t_json["tool_choice"] != json!({ "type": "none" })
+    {
+        return Err(
+            "codex anthropic compaction busted prompt cache prefix or omitted tool_choice=none"
+                .to_owned(),
+        );
+    }
+    if matches!(
+        compaction::trigger_for("claude-opus-5-5"),
+        ResponseItem::CompactionTrigger { .. }
+    ) || !matches!(
+        compaction::trigger_for("gpt-6.2-sol"),
+        ResponseItem::CompactionTrigger { .. }
+    ) {
+        return Err("codex compaction::trigger_for selected wrong trigger for model".to_owned());
+    }
+    let lc_cfg = ModelConfig::for_sim(claude_model);
+    let lc_prefix = shared_request_prefix("lc-key", parity_tools, "sys")
+        .map_err(|error| format!("lc prefix failed: {error}"))?;
+    let lc_profile = RequestProfile::new("sim-lc", "lc-key", lc_prefix);
+    let lc_hist = [ResponseItem::message(
+        MessageRole::User,
+        [ContentItem::input_text("hi")],
+    )];
+    let lc_input = ResponsesInput::new(lc_profile.prefix(), &lc_hist, None);
+    let lc_normal = render_json_for_sim(&lc_cfg, claude_model, lc_input, None, &lc_profile)
+        .map_err(|error| format!("lc normal render failed: {error}"))?;
+    let lc_compact =
+        render_local_compaction_json_for_sim(&lc_cfg, claude_model, lc_input, &lc_profile)
+            .map_err(|error| format!("lc compact render failed: {error}"))?;
+    if lc_compact["tools"] != lc_normal["tools"] || lc_compact["tool_choice"] != json!("none") {
+        return Err(
+            "codex local compaction stripped top-level tools instead of setting tool_choice=none"
+                .to_owned(),
+        );
+    }
+
+    let ws_lite_headers =
+        socket_headers_for_sim(true).map_err(|error| format!("ws lite headers failed: {error}"))?;
+    let mut ws_non_lite_headers = socket_headers_for_sim(false)
+        .map_err(|error| format!("ws non-lite headers failed: {error}"))?;
+    if mutation == WireParityMutation::CodexWsNonLiteHeaderLeak {
+        ws_non_lite_headers.insert(
+            "x-codex-beta-features",
+            nanocode_http::types::header::HeaderValue::from_static("remote_compaction_v2"),
+        );
+    }
+    if ws_lite_headers
+        .get("x-openai-internal-codex-responses-lite")
+        .and_then(|value| value.to_str().ok())
+        != Some("true")
+        || ws_lite_headers
+            .get("x-codex-beta-features")
+            .and_then(|value| value.to_str().ok())
+            != Some("remote_compaction_v2")
+    {
+        return Err(
+            "codex lite websocket headers missing responses-lite or remote_compaction_v2"
+                .to_owned(),
+        );
+    }
+    if ws_non_lite_headers
+        .get("x-openai-internal-codex-responses-lite")
+        .is_some()
+        || ws_non_lite_headers.get("x-codex-beta-features").is_some()
+    {
+        return Err(
+            "codex non-lite websocket headers leaked responses-lite or remote_compaction_v2"
+                .to_owned(),
+        );
+    }
+
+    stats.prefix_checks += 11;
     *digest = fnv(
         *digest,
         &(coalesced.as_secs() ^ u64::from(max_attempts)).to_le_bytes(),
